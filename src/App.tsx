@@ -26,6 +26,8 @@ const DATABASE_NAME = 'looper-studio';
 const STORE_NAME = 'projects';
 
 const CategorySchema = z.object({ id: z.string(), label: z.string().min(1), color: z.string() });
+const PersonSchema = z.object({ id: z.string(), name: z.string().min(1) });
+const ScenePersonSchema = z.object({ personId: z.string(), notes: z.string().default('') });
 const MediaReferenceSchema = z.object({
   assetId: z.string(),
   sourceIn: z.number().int().nonnegative(),
@@ -35,6 +37,8 @@ const SceneSchema = z.object({
   id: z.string(),
   title: z.string(),
   summary: z.string(),
+  setting: z.string().default(''),
+  people: z.array(ScenePersonSchema).default([]),
   tags: z.array(z.string()).default([]),
   start: z.number().int().nonnegative(),
   duration: z.number().int().positive(),
@@ -60,6 +64,8 @@ const ProjectSchema = z.object({
   scenes: z.array(SceneSchema),
   loops: z.array(LoopSchema),
   categories: z.array(CategorySchema),
+  people: z.array(PersonSchema).default([]),
+  tagColors: z.record(z.string(), z.string()).default({}),
   assets: z.array(AssetSchema).default([]),
 });
 
@@ -67,8 +73,11 @@ type Project = z.infer<typeof ProjectSchema>;
 type Scene = Project['scenes'][number];
 type Loop = Project['loops'][number];
 type Category = Project['categories'][number];
+type Person = Project['people'][number];
+type ScenePerson = Scene['people'][number];
 type Selection = { kind: 'scene' | 'loop'; id: string } | null;
 type SelectionGroup = { kind: 'scene' | 'loop'; ids: string[] } | null;
+type TagColorPopover = { tag: string; left: number; top: number } | null;
 type ProjectHistory = { past: Project[]; future: Project[] };
 type DragState = {
   kind: 'scene' | 'loop';
@@ -100,6 +109,7 @@ type WindowWithFilePickers = Window & {
 };
 
 const categoryColors = ['#f47761', '#298a78', '#d39a32', '#6d7e91', '#ad6a9d'];
+const defaultTagColors = ['#d96c5f', '#c58a22', '#6d914f', '#298a78', '#3986a3', '#6878a8', '#a35f85', '#8c6d50', '#758078', '#bd5b67'];
 const seconds = (value: number) => Math.round(value * TICKS_PER_SECOND);
 const secondsFromTicks = (value: number) => value / TICKS_PER_SECOND;
 
@@ -110,6 +120,28 @@ function formatClock(ticks: number) {
 
 const formatSecondsInput = (ticks: number) => Number(secondsFromTicks(ticks).toFixed(1));
 const makeId = () => crypto.randomUUID();
+const getDefaultTagColor = (tag: string) => {
+  let hash = 0;
+  for (const character of tag) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  return defaultTagColors[hash % defaultTagColors.length];
+};
+const getTagColor = (project: Project, tag: string) => project.tagColors[tag] ?? getDefaultTagColor(tag);
+
+function AutoResizeTextarea({ value, ...props }: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'rows'>) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const resize = () => {
+      textarea.style.height = 'auto';
+      textarea.style.height = `${textarea.scrollHeight}px`;
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [value]);
+  return <textarea {...props} ref={textareaRef} rows={1} value={value} />;
+}
 
 function createSampleProject(): Project {
   const categories: Category[] = [
@@ -124,10 +156,10 @@ function createSampleProject(): Project {
     updatedAt: new Date().toISOString(),
     ticksPerSecond: TICKS_PER_SECOND,
     scenes: [
-      { id: 's1', title: 'The last train', summary: 'A platform empties, but the lights stay on.', tags: ['intro'], start: seconds(0), duration: seconds(13) },
-      { id: 's2', title: 'After the rush', summary: 'The city settles into its second shift.', tags: ['context'], start: seconds(17), duration: seconds(14) },
-      { id: 's3', title: 'Inside the grid', summary: 'Follow the invisible systems still at work.', tags: ['explainer'], start: seconds(34), duration: seconds(16) },
-      { id: 's4', title: 'A softer landing', summary: 'Return to the platform with a new perspective.', tags: ['outro'], start: seconds(54), duration: seconds(12) },
+      { id: 's1', title: 'The last train', summary: 'A platform empties, but the lights stay on.', setting: '', people: [], tags: ['intro'], start: seconds(0), duration: seconds(13) },
+      { id: 's2', title: 'After the rush', summary: 'The city settles into its second shift.', setting: '', people: [], tags: ['context'], start: seconds(17), duration: seconds(14) },
+      { id: 's3', title: 'Inside the grid', summary: 'Follow the invisible systems still at work.', setting: '', people: [], tags: ['explainer'], start: seconds(34), duration: seconds(16) },
+      { id: 's4', title: 'A softer landing', summary: 'Return to the platform with a new perspective.', setting: '', people: [], tags: ['outro'], start: seconds(54), duration: seconds(12) },
     ],
     loops: [
       { id: 'l1', title: 'Why are the lights still on?', description: 'The opening question. Resolve it after we see the night shift.', start: seconds(4), end: seconds(34), categoryId: 'question' },
@@ -135,6 +167,8 @@ function createSampleProject(): Project {
       { id: 'l3', title: 'How the grid breathes', description: 'Explain demand, storage, and the people balancing both.', start: seconds(31), end: seconds(58), categoryId: 'explainer' },
     ],
     categories,
+    people: [],
+    tagColors: {},
     assets: [],
   };
 }
@@ -215,11 +249,12 @@ function getSceneTagRows(scenes: Scene[]) {
     previousSegments = currentSegments;
   }
 
-  const rowEnds: number[] = [];
-  return segments.sort((left, right) => left.start - right.start || left.end - right.end).map((segment) => {
-    let row = rowEnds.findIndex((end) => end <= segment.start);
-    if (row < 0) row = rowEnds.length;
-    rowEnds[row] = segment.end;
+  const rowIntervals: { start: number; end: number }[][] = [];
+  return segments.sort((left, right) => right.end - right.start - (left.end - left.start) || left.start - right.start).map((segment) => {
+    let row = rowIntervals.findIndex((intervals) => intervals.every((interval) => interval.end <= segment.start || segment.end <= interval.start));
+    if (row < 0) row = rowIntervals.length;
+    rowIntervals[row] ??= [];
+    rowIntervals[row].push({ start: segment.start, end: segment.end });
     return { ...segment, row };
   });
 }
@@ -235,6 +270,8 @@ function App() {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [categoryDraftOpen, setCategoryDraftOpen] = useState(false);
   const [categoryDraft, setCategoryDraft] = useState('');
+  const [personDraft, setPersonDraft] = useState('');
+  const [tagColorPopover, setTagColorPopover] = useState<TagColorPopover>(null);
   const [message, setMessage] = useState('');
   const [history, setHistory] = useState<ProjectHistory>({ past: [], future: [] });
   const projectRef = useRef(project);
@@ -270,6 +307,7 @@ function App() {
   const selectOne = (kind: 'scene' | 'loop', id: string) => {
     setSelection({ kind, id });
     setSelectionGroup({ kind, ids: [id] });
+    setTagColorPopover(null);
   };
   const toggleMultiSelection = (kind: 'scene' | 'loop', id: string) => {
     const currentIds = selectionGroup?.kind === kind ? selectionGroup.ids : [];
@@ -415,6 +453,11 @@ function App() {
 
   const selectedScene = selection?.kind === 'scene' ? project.scenes.find((scene) => scene.id === selection.id) : undefined;
   const selectedLoop = selection?.kind === 'loop' ? project.loops.find((loop) => loop.id === selection.id) : undefined;
+  const usedTagNames = [...new Set(project.scenes.flatMap((scene) => scene.tags.map((tag) => tag.trim()).filter(Boolean)))].sort((left, right) => left.localeCompare(right));
+  const usedTagColors = [...new Set(usedTagNames.map((tag) => getTagColor(project, tag)))];
+  useEffect(() => {
+    if (tagColorPopover && !usedTagNames.includes(tagColorPopover.tag)) setTagColorPopover(null);
+  }, [tagColorPopover, usedTagNames]);
   const timelineEnd = Math.max(0, ...project.scenes.map((scene) => scene.start + scene.duration), ...project.loops.map((loop) => loop.end));
   const visibleSeconds = Math.max(75, Math.ceil((secondsFromTicks(timelineEnd) + 25) / 15) * 15);
   const trackX = 132;
@@ -438,6 +481,7 @@ function App() {
   const addScene = () => {
     const scene: Scene = {
       id: makeId(), title: 'New scene', summary: '',
+      setting: '', people: [],
       tags: [],
       start: Math.ceil(timelineEnd / seconds(1)) * seconds(1), duration: seconds(12),
     };
@@ -465,7 +509,7 @@ function App() {
     }
     clearSelection();
   };
-  const setSceneField = (key: 'title' | 'summary' | 'tags' | 'start' | 'duration', value: string) => {
+  const setSceneField = (key: 'title' | 'summary' | 'setting' | 'tags' | 'start' | 'duration', value: string) => {
     if (!selectedScene) return;
     updateProject((current) => ({
       ...current,
@@ -481,6 +525,60 @@ function App() {
           return { ...scene, tags: [...new Set(tags)] };
         }
         return { ...scene, [key]: value };
+      }),
+    }));
+  };
+  const setTagColor = (tag: string, color: string) => {
+    updateProject((current) => ({ ...current, tagColors: { ...current.tagColors, [tag]: color } }));
+  };
+  const openTagColorPopover = (tag: string, anchor: Element, clientX: number, clientY: number) => {
+    const frame = anchor.closest('.timeline-frame');
+    if (!frame) return;
+    const bounds = frame.getBoundingClientRect();
+    const anchorBounds = anchor.getBoundingClientRect();
+    const leftLimit = Math.max(8, bounds.width - 258);
+    const topLimit = Math.max(8, bounds.height - 230);
+    const left = Math.max(8, Math.min(leftLimit, (clientX || anchorBounds.left) - bounds.left + 8));
+    const top = Math.max(8, Math.min(topLimit, (clientY || anchorBounds.bottom) - bounds.top + 8));
+    setTagColorPopover({ tag, left, top });
+  };
+  const addPersonToScene = (personName: string) => {
+    if (!selectedScene) return;
+    const name = personName.trim();
+    if (!name) return;
+    const existing = project.people.find((person) => person.name.toLowerCase() === name.toLowerCase());
+    if (existing && selectedScene.people.some((person) => person.personId === existing.id)) {
+      setPersonDraft('');
+      return;
+    }
+    const person: Person = existing ?? { id: makeId(), name };
+    updateProject((current) => ({
+      ...current,
+      people: current.people.some((item) => item.id === person.id) ? current.people : [...current.people, person],
+      scenes: current.scenes.map((scene) => scene.id !== selectedScene.id ? scene : {
+        ...scene,
+        people: [...scene.people, { personId: person.id, notes: '' }],
+      }),
+    }));
+    setPersonDraft('');
+  };
+  const setPersonNotes = (personId: ScenePerson['personId'], notes: string) => {
+    if (!selectedScene) return;
+    updateProject((current) => ({
+      ...current,
+      scenes: current.scenes.map((scene) => scene.id !== selectedScene.id ? scene : {
+        ...scene,
+        people: scene.people.map((person) => person.personId === personId ? { ...person, notes } : person),
+      }),
+    }));
+  };
+  const removePersonFromScene = (personId: ScenePerson['personId']) => {
+    if (!selectedScene) return;
+    updateProject((current) => ({
+      ...current,
+      scenes: current.scenes.map((scene) => scene.id !== selectedScene.id ? scene : {
+        ...scene,
+        people: scene.people.filter((person) => person.personId !== personId),
       }),
     }));
   };
@@ -653,7 +751,7 @@ function App() {
           <div className="outline-list">
             {[...project.scenes].sort((a, b) => a.start - b.start).map((scene, index) => (
               <button key={scene.id} className={`outline-item ${isSelected('scene', scene.id) ? 'outline-item-selected' : ''}`} onClick={(event) => { if (event.shiftKey) toggleMultiSelection('scene', scene.id); else selectOne('scene', scene.id); setView('timeline'); }}>
-                <span className="outline-index">{String(index + 1).padStart(2, '0')}</span><span className="outline-copy"><strong>{scene.title || 'Untitled scene'}</strong><small>{formatClock(scene.start)} <span>·</span> {formatClock(scene.start + scene.duration)}</small>{scene.tags.length > 0 && <span className="scene-tags">{scene.tags.map((tag) => <span className="scene-tag" key={tag}>{tag}</span>)}</span>}</span>
+                <span className="outline-index">{String(index + 1).padStart(2, '0')}</span><span className="outline-copy"><strong>{scene.title || 'Untitled scene'}</strong><small>{formatClock(scene.start)} <span>·</span> {formatClock(scene.start + scene.duration)}</small>{scene.tags.length > 0 && <span className="scene-tags">{scene.tags.map((tag) => <span className="scene-tag" key={tag} style={{ color: getTagColor(project, tag), backgroundColor: `${getTagColor(project, tag)}20` }}>{tag}</span>)}</span>}</span>
               </button>
             ))}
             {project.scenes.length === 0 && <p className="empty-note">Your scene sequence starts here.</p>}
@@ -689,7 +787,10 @@ function App() {
             </div>
           </div>
 
-          {view === 'timeline' ? <div className="timeline-frame">
+          {view === 'timeline' ? <div className="timeline-frame" onPointerDown={(event) => {
+            const target = event.target as Element;
+            if (!target.closest('.scene-tag-pill, .tag-color-popover')) setTagColorPopover(null);
+          }}>
             <div className="timeline-legend"><span><i className="legend-scene" />SCENES</span><span><i className="legend-loop" />LOOP SPANS</span><span className="legend-hint"><Move size={12} /> Drag to move or change track <b>·</b> Shift-click to select <b>·</b> Pull an edge to trim</span></div>
             <div className="timeline-scroll">
               <svg className="timeline-svg" width={timelineWidth} height={timelineHeight} viewBox={`0 0 ${timelineWidth} ${timelineHeight}`} role="img" aria-label="Interactive scene, tag, and loop timeline">
@@ -703,10 +804,17 @@ function App() {
                   const width = Math.max(1, secondsFromTicks(end - start) * scale - 2);
                   const y = 54 + row * sceneTagRowHeight;
                   const clipId = `scene-tag-text-${index}`;
-                  return <g key={`${tag}-${start}-${end}`}>
+                  const color = getTagColor(project, tag);
+                  return <g key={`${tag}-${start}-${end}`} className="scene-tag-pill" role="button" tabIndex={0} aria-label={`Edit color for ${tag}`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => openTagColorPopover(tag, event.currentTarget, event.clientX, event.clientY)} onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      const bounds = event.currentTarget.getBoundingClientRect();
+                      openTagColorPopover(tag, event.currentTarget, bounds.left, bounds.bottom);
+                    }
+                  }}>
                     <title>{tag}</title>
                     <defs><clipPath id={clipId}><rect x={x + 7} y={y} width={Math.max(0, width - 12)} height="15" /></clipPath></defs>
-                    <rect x={x + 1} y={y} width={width} height="15" rx="7.5" className="scene-tag-span-bg" />
+                    <rect x={x + 1} y={y} width={width} height="15" rx="7.5" className="scene-tag-span-bg" style={{ fill: color, stroke: color }} fillOpacity="0.16" strokeOpacity="0.65" />
                     <text x={x + 7} y={y + 10.5} className="scene-tag-span-text" clipPath={`url(#${clipId})`}>{tag}</text>
                   </g>;
                 })}
@@ -747,6 +855,12 @@ function App() {
                 {project.scenes.length === 0 && project.loops.length === 0 && <text x={trackX + 24} y={sceneTop + 61} className="empty-timeline-label">Add a scene or loop to begin shaping your story.</text>}
               </svg>
             </div>
+            {tagColorPopover && <div className="tag-color-popover" role="dialog" aria-label={`Color for ${tagColorPopover.tag}`} style={{ left: tagColorPopover.left, top: tagColorPopover.top }}>
+              <div className="tag-color-popover-heading"><span className="tag-color-marker" style={{ backgroundColor: getTagColor(project, tagColorPopover.tag) }} /><strong>{tagColorPopover.tag}</strong><button className="icon-button tag-color-close" type="button" aria-label="Close tag color picker" title="Close" onClick={() => setTagColorPopover(null)}><X size={14} /></button></div>
+              <div className="tag-color-section"><span className="tag-color-section-title">Default colors</span><div className="tag-color-swatches">{defaultTagColors.map((preset, index) => <button className={`tag-color-swatch ${getTagColor(project, tagColorPopover.tag).toLowerCase() === preset ? 'tag-color-swatch-selected' : ''}`} type="button" key={preset} title={`Default color ${index + 1}`} aria-label={`Set ${tagColorPopover.tag} to color ${preset}`} style={{ backgroundColor: preset }} onClick={() => setTagColor(tagColorPopover.tag, preset)}>{getTagColor(project, tagColorPopover.tag).toLowerCase() === preset && <Check size={11} />}</button>)}</div></div>
+              <label className="tag-custom-color"><span>Custom color</span><input type="color" aria-label={`Custom color for ${tagColorPopover.tag}`} value={getTagColor(project, tagColorPopover.tag)} onChange={(event) => setTagColor(tagColorPopover.tag, event.target.value)} /></label>
+              {usedTagColors.length > 0 && <div className="tag-color-section"><span className="tag-color-section-title">Currently used colors</span><div className="tag-color-swatches">{usedTagColors.map((usedColor) => <button className={`tag-color-swatch ${getTagColor(project, tagColorPopover.tag).toLowerCase() === usedColor.toLowerCase() ? 'tag-color-swatch-selected' : ''}`} type="button" key={usedColor} title={`Reuse ${usedColor}`} aria-label={`Set ${tagColorPopover.tag} to ${usedColor}`} style={{ backgroundColor: usedColor }} onClick={() => setTagColor(tagColorPopover.tag, usedColor)}>{getTagColor(project, tagColorPopover.tag).toLowerCase() === usedColor.toLowerCase() && <Check size={11} />}</button>)}</div></div>}
+            </div>}
             <div className="timeline-footnote"><Clock3 size={13} /><span>Timeline time</span><span className="footnote-separator">/</span><span>Snap: 0.5 sec</span><span className="footnote-right">Gaps are story space, not missing data.</span></div>
           </div> : <div className="loop-index-view">
             <div className="loop-index-intro"><div><span className="eyebrow">INDEPENDENT STORY THREADS</span><h2>Every open thread, in one place.</h2></div><span className="index-total">{String(project.loops.length).padStart(2, '0')} <small>LOOPS</small></span></div>
@@ -770,14 +884,25 @@ function App() {
           </div> : selectedScene ? <div className="inspector-content">
             <div className="inspector-object-type"><span className="object-icon scene-object-icon"><Film size={15} /></span><span>SCENE</span><span className="object-id">{selectedScene.id.slice(0, 6).toUpperCase()}</span></div>
             <label className="field-label">Scene title<input className="text-field title-field" value={selectedScene.title} onChange={(event) => setSceneField('title', event.target.value)} /></label>
-            <label className="field-label">Beat notes<textarea className="text-field notes-field" rows={4} placeholder="What happens in this scene?" value={selectedScene.summary} onChange={(event) => setSceneField('summary', event.target.value)} /></label>
+            <label className="field-label">Beat notes<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="What happens in this scene?" value={selectedScene.summary} onChange={(event) => setSceneField('summary', event.target.value)} /></label>
+            <label className="field-label">Setting<input className="text-field" placeholder="Where does this scene take place?" value={selectedScene.setting} onChange={(event) => setSceneField('setting', event.target.value)} /></label>
+            <div className="field-label"><div>People</div><div className="person-picker"><input className="text-field" aria-label="Select or add a person" list="project-people-options" placeholder="Select or add a person" value={personDraft} onChange={(event) => {
+              const name = event.target.value;
+              setPersonDraft(name);
+              if (project.people.some((person) => person.name.toLowerCase() === name.trim().toLowerCase())) addPersonToScene(name);
+            }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addPersonToScene(personDraft); } }} /><datalist id="project-people-options">{project.people.map((person) => <option key={person.id} value={person.name} />)}</datalist><button className="icon-button subtle-icon person-add-button" type="button" title="Add person to scene" aria-label="Add person to scene" onClick={() => addPersonToScene(personDraft)}><Plus size={15} /></button></div></div>
+            {selectedScene.people.length > 0 && <div className="scene-people-list">{selectedScene.people.map((assignedPerson) => {
+              const person = project.people.find((item) => item.id === assignedPerson.personId);
+              if (!person) return null;
+              return <div className="scene-person-entry" key={person.id}><div className="scene-person-content"><strong>{person.name}</strong><AutoResizeTextarea className="text-field person-notes-field auto-resize-textarea" aria-label={`Notes for ${person.name}`} placeholder={`Notes about ${person.name} in this scene`} value={assignedPerson.notes} onChange={(event) => setPersonNotes(person.id, event.target.value)} /></div><button className="icon-button person-remove-button" type="button" title={`Remove ${person.name} from scene`} aria-label={`Remove ${person.name} from scene`} onClick={() => removePersonFromScene(person.id)}><X size={13} /></button></div>;
+            })}</div>}
             <label className="field-label">Tags <span>(comma-separated)</span><input className="text-field" placeholder="intro, setup, outro" value={selectedScene.tags.join(', ')} onChange={(event) => setSceneField('tags', event.target.value)} /></label>
             <div className="field-row"><label className="field-label">Start <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedScene.start)} onChange={(event) => setSceneField('start', event.target.value)} /></label><label className="field-label">Duration <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedScene.duration)} onChange={(event) => setSceneField('duration', event.target.value)} /></label></div>
             <div className="inspector-info"><span className="info-icon"><Check size={13} /></span><span>Media can be attached to this scene later.</span></div><button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete scene</button>
           </div> : selectedLoop ? <div className="inspector-content">
             <div className="inspector-object-type"><span className="object-icon loop-object-icon" style={{ color: selectedCategory?.color }}><CircleDot size={15} /></span><span>LOOP</span><span className="object-id">{selectedLoop.id.slice(0, 6).toUpperCase()}</span></div>
             <label className="field-label">Loop title<input className="text-field title-field" value={selectedLoop.title} onChange={(event) => setLoopField('title', event.target.value)} /></label>
-            <label className="field-label">What opens here?<textarea className="text-field notes-field" rows={4} placeholder="Describe the thread or payoff." value={selectedLoop.description} onChange={(event) => setLoopField('description', event.target.value)} /></label>
+            <label className="field-label">What opens here?<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="Describe the thread or payoff." value={selectedLoop.description} onChange={(event) => setLoopField('description', event.target.value)} /></label>
             <label className="field-label">Category</label><div className="category-select-wrap"><span className="category-swatch" style={{ background: selectedCategory?.color ?? '#718078' }} /><select className="text-field category-select" value={selectedLoop.categoryId} onChange={(event) => setLoopField('categoryId', event.target.value)}>{project.categories.map((category) => <option value={category.id} key={category.id}>{category.label}</option>)}</select></div>
             {categoryDraftOpen ? <div className="new-category-row"><input autoFocus className="text-field" placeholder="New category" value={categoryDraft} onChange={(event) => setCategoryDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') addCategory(); if (event.key === 'Escape') setCategoryDraftOpen(false); }} /><button className="icon-button confirm-category" title="Add category" aria-label="Add category" onClick={addCategory}><Check size={15} /></button></div> : <button className="add-category-link" onClick={() => setCategoryDraftOpen(true)}><Plus size={13} />Create category</button>}
             <div className="field-row loop-time-fields"><label className="field-label">Opens <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedLoop.start)} onChange={(event) => setLoopField('start', event.target.value)} /></label><label className="field-label">Closes <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedLoop.end)} onChange={(event) => setLoopField('end', event.target.value)} /></label></div>
