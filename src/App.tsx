@@ -1,0 +1,794 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronRight,
+  CircleDot,
+  Clock3,
+  FilePlus2,
+  Film,
+  FolderOpen,
+  LayoutList,
+  Maximize2,
+  Minus,
+  Move,
+  Plus,
+  Save,
+  Redo2,
+  Trash2,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { z } from 'zod';
+
+const TICKS_PER_SECOND = 120_000;
+const SNAP_SECONDS = 0.5;
+const DATABASE_NAME = 'looper-studio';
+const STORE_NAME = 'projects';
+
+const CategorySchema = z.object({ id: z.string(), label: z.string().min(1), color: z.string() });
+const MediaReferenceSchema = z.object({
+  assetId: z.string(),
+  sourceIn: z.number().int().nonnegative(),
+  sourceOut: z.number().int().nonnegative(),
+});
+const SceneSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  tags: z.array(z.string()).default([]),
+  start: z.number().int().nonnegative(),
+  duration: z.number().int().positive(),
+  track: z.number().int().nonnegative().optional(),
+  media: z.array(MediaReferenceSchema).optional(),
+});
+const LoopSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  start: z.number().int().nonnegative(),
+  end: z.number().int().positive(),
+  categoryId: z.string(),
+  track: z.number().int().nonnegative().optional(),
+});
+const AssetSchema = z.object({ id: z.string(), name: z.string(), uri: z.string() });
+const ProjectSchema = z.object({
+  formatVersion: z.literal(1),
+  id: z.string(),
+  title: z.string().min(1),
+  updatedAt: z.string(),
+  ticksPerSecond: z.number().int().positive(),
+  scenes: z.array(SceneSchema),
+  loops: z.array(LoopSchema),
+  categories: z.array(CategorySchema),
+  assets: z.array(AssetSchema).default([]),
+});
+
+type Project = z.infer<typeof ProjectSchema>;
+type Scene = Project['scenes'][number];
+type Loop = Project['loops'][number];
+type Category = Project['categories'][number];
+type Selection = { kind: 'scene' | 'loop'; id: string } | null;
+type SelectionGroup = { kind: 'scene' | 'loop'; ids: string[] } | null;
+type ProjectHistory = { past: Project[]; future: Project[] };
+type DragState = {
+  kind: 'scene' | 'loop';
+  id: string;
+  ids: string[];
+  mode: 'move' | 'start' | 'end';
+  originX: number;
+  originY: number;
+  originStart: number;
+  originEnd: number;
+  rowHeight: number;
+  originRows: Record<string, number>;
+  originProject: Project;
+};
+type WindowWithFilePickers = Window & {
+  showOpenFilePicker?: (options: {
+    multiple: boolean;
+    types: { description: string; accept: Record<string, string[]> }[];
+  }) => Promise<{ getFile: () => Promise<File> }[]>;
+  showSaveFilePicker?: (options: {
+    suggestedName: string;
+    types: { description: string; accept: Record<string, string[]> }[];
+  }) => Promise<{
+    createWritable: () => Promise<{
+      write: (data: Blob | string) => Promise<void>;
+      close: () => Promise<void>;
+    }>;
+  }>;
+};
+
+const categoryColors = ['#f47761', '#298a78', '#d39a32', '#6d7e91', '#ad6a9d'];
+const seconds = (value: number) => Math.round(value * TICKS_PER_SECOND);
+const secondsFromTicks = (value: number) => value / TICKS_PER_SECOND;
+
+function formatClock(ticks: number) {
+  const totalSeconds = Math.max(0, Math.floor(secondsFromTicks(ticks)));
+  return `${String(Math.floor(totalSeconds / 60)).padStart(2, '0')}:${String(totalSeconds % 60).padStart(2, '0')}`;
+}
+
+const formatSecondsInput = (ticks: number) => Number(secondsFromTicks(ticks).toFixed(1));
+const makeId = () => crypto.randomUUID();
+
+function createSampleProject(): Project {
+  const categories: Category[] = [
+    { id: 'question', label: 'Question', color: '#f47761' },
+    { id: 'build', label: 'Build', color: '#298a78' },
+    { id: 'explainer', label: 'Explainer', color: '#d39a32' },
+  ];
+  return {
+    formatVersion: 1,
+    id: makeId(),
+    title: 'Why does a city go quiet?',
+    updatedAt: new Date().toISOString(),
+    ticksPerSecond: TICKS_PER_SECOND,
+    scenes: [
+      { id: 's1', title: 'The last train', summary: 'A platform empties, but the lights stay on.', tags: ['intro'], start: seconds(0), duration: seconds(13) },
+      { id: 's2', title: 'After the rush', summary: 'The city settles into its second shift.', tags: ['context'], start: seconds(17), duration: seconds(14) },
+      { id: 's3', title: 'Inside the grid', summary: 'Follow the invisible systems still at work.', tags: ['explainer'], start: seconds(34), duration: seconds(16) },
+      { id: 's4', title: 'A softer landing', summary: 'Return to the platform with a new perspective.', tags: ['outro'], start: seconds(54), duration: seconds(12) },
+    ],
+    loops: [
+      { id: 'l1', title: 'Why are the lights still on?', description: 'The opening question. Resolve it after we see the night shift.', start: seconds(4), end: seconds(34), categoryId: 'question' },
+      { id: 'l2', title: 'The overnight build', description: 'A visual montage of maintenance, kitchens, and freight.', start: seconds(19), end: seconds(42), categoryId: 'build' },
+      { id: 'l3', title: 'How the grid breathes', description: 'Explain demand, storage, and the people balancing both.', start: seconds(31), end: seconds(58), categoryId: 'explainer' },
+    ],
+    categories,
+    assets: [],
+  };
+}
+
+function openDatabase() {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(DATABASE_NAME, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function readLocalProject() {
+  const database = await openDatabase();
+  return new Promise<Project | undefined>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readonly');
+    const request = transaction.objectStore(STORE_NAME).get('active');
+    request.onsuccess = () => {
+      const parsed = ProjectSchema.safeParse(request.result);
+      resolve(parsed.success ? parsed.data : undefined);
+    };
+    request.onerror = () => reject(request.error);
+    transaction.oncomplete = () => database.close();
+    transaction.onerror = () => database.close();
+  });
+}
+
+async function writeLocalProject(project: Project) {
+  const database = await openDatabase();
+  return new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    transaction.objectStore(STORE_NAME).put(project, 'active');
+    transaction.oncomplete = () => { database.close(); resolve(); };
+    transaction.onerror = () => { database.close(); reject(transaction.error); };
+  });
+}
+
+function getLoopRows(loops: Loop[]) {
+  const rowEnds: number[] = [];
+  return [...loops].sort((left, right) => left.start - right.start).map((loop) => {
+    let row = loop.track ?? 0;
+    while (rowEnds[row] !== undefined && rowEnds[row] > loop.start) row += 1;
+    rowEnds[row] = loop.end;
+    return { loop, row };
+  });
+}
+
+function getSceneRows(scenes: Scene[]) {
+  const rowEnds: number[] = [];
+  return [...scenes].sort((left, right) => left.start - right.start).map((scene) => {
+    let row = scene.track ?? 0;
+    while (rowEnds[row] !== undefined && rowEnds[row] > scene.start) row += 1;
+    rowEnds[row] = scene.start + scene.duration;
+    return { scene, row };
+  });
+}
+
+function getSceneTagRows(scenes: Scene[]) {
+  const segments: { tag: string; start: number; end: number }[] = [];
+  const orderedScenes = [...scenes].sort((left, right) => left.start - right.start);
+  let previousSegments = new Map<string, { tag: string; start: number; end: number }>();
+
+  for (const scene of orderedScenes) {
+    const sceneEnd = scene.start + scene.duration;
+    const currentSegments = new Map<string, { tag: string; start: number; end: number }>();
+    for (const tag of new Set(scene.tags.map((value) => value.trim()).filter(Boolean))) {
+      const continued = previousSegments.get(tag);
+      if (continued) {
+        continued.end = sceneEnd;
+        currentSegments.set(tag, continued);
+      } else {
+        const segment = { tag, start: scene.start, end: sceneEnd };
+        segments.push(segment);
+        currentSegments.set(tag, segment);
+      }
+    }
+    previousSegments = currentSegments;
+  }
+
+  const rowEnds: number[] = [];
+  return segments.sort((left, right) => left.start - right.start || left.end - right.end).map((segment) => {
+    let row = rowEnds.findIndex((end) => end <= segment.start);
+    if (row < 0) row = rowEnds.length;
+    rowEnds[row] = segment.end;
+    return { ...segment, row };
+  });
+}
+
+function App() {
+  const [project, setProject] = useState<Project>(createSampleProject);
+  const [ready, setReady] = useState(false);
+  const [saveState, setSaveState] = useState('Loading local project');
+  const [selection, setSelection] = useState<Selection>({ kind: 'loop', id: 'l1' });
+  const [selectionGroup, setSelectionGroup] = useState<SelectionGroup>({ kind: 'loop', ids: ['l1'] });
+  const [view, setView] = useState<'timeline' | 'loops'>('timeline');
+  const [scale, setScale] = useState(12);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [categoryDraftOpen, setCategoryDraftOpen] = useState(false);
+  const [categoryDraft, setCategoryDraft] = useState('');
+  const [message, setMessage] = useState('');
+  const [history, setHistory] = useState<ProjectHistory>({ past: [], future: [] });
+  const projectRef = useRef(project);
+  const historyRef = useRef(history);
+  const lastHistoryEditRef = useRef(0);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const setHistoryState = (next: ProjectHistory) => {
+    historyRef.current = next;
+    setHistory(next);
+  };
+  const recordHistory = (snapshot: Project, coalesce = true) => {
+    const now = Date.now();
+    const current = historyRef.current;
+    const isSameEdit = coalesce && now - lastHistoryEditRef.current < 700;
+    setHistoryState({
+      past: isSameEdit ? current.past : [...current.past, snapshot].slice(-100),
+      future: [],
+    });
+    lastHistoryEditRef.current = now;
+  };
+  const commitProject = (next: Project, record = true) => {
+    const current = projectRef.current;
+    if (current === next) return;
+    if (record) recordHistory(current);
+    projectRef.current = next;
+    setProject(next);
+  };
+  const updateProject = (change: (current: Project) => Project) => {
+    const current = projectRef.current;
+    commitProject({ ...change(current), updatedAt: new Date().toISOString() });
+  };
+  const selectOne = (kind: 'scene' | 'loop', id: string) => {
+    setSelection({ kind, id });
+    setSelectionGroup({ kind, ids: [id] });
+  };
+  const toggleMultiSelection = (kind: 'scene' | 'loop', id: string) => {
+    const currentIds = selectionGroup?.kind === kind ? selectionGroup.ids : [];
+    const isSelected = currentIds.includes(id);
+    const ids = isSelected ? currentIds.filter((selectedId) => selectedId !== id) : [...currentIds, id];
+    if (ids.length === 0) {
+      setSelection(null);
+      setSelectionGroup(null);
+      return;
+    }
+    const activeId = isSelected && selection?.kind === kind && ids.includes(selection.id) ? selection.id : ids.includes(id) ? id : ids[0];
+    setSelection({ kind, id: activeId });
+    setSelectionGroup({ kind, ids });
+  };
+  const clearSelection = () => {
+    setSelection(null);
+    setSelectionGroup(null);
+  };
+  const isSelected = (kind: 'scene' | 'loop', id: string) => selectionGroup?.kind === kind && selectionGroup.ids.includes(id);
+  const replaceProject = (next: Project) => {
+    projectRef.current = next;
+    setProject(next);
+    setHistoryState({ past: [], future: [] });
+    lastHistoryEditRef.current = 0;
+    clearSelection();
+  };
+  const restoreProject = (next: Project) => {
+    projectRef.current = next;
+    setProject(next);
+    if (!selection || !selectionGroup) return;
+    const items = selectionGroup.kind === 'scene' ? next.scenes : next.loops;
+    const ids = selectionGroup.ids.filter((id) => items.some((item) => item.id === id));
+    if (ids.length === 0) {
+      clearSelection();
+      return;
+    }
+    const id = ids.includes(selection.id) ? selection.id : ids[0];
+    setSelection({ kind: selectionGroup.kind, id });
+    setSelectionGroup({ kind: selectionGroup.kind, ids });
+  };
+  const undo = () => {
+    const current = historyRef.current;
+    if (current.past.length === 0) return;
+    const previous = current.past[current.past.length - 1];
+    setHistoryState({ past: current.past.slice(0, -1), future: [...current.future, projectRef.current].slice(-100) });
+    lastHistoryEditRef.current = 0;
+    restoreProject(previous);
+  };
+  const redo = () => {
+    const current = historyRef.current;
+    if (current.future.length === 0) return;
+    const next = current.future[current.future.length - 1];
+    setHistoryState({ past: [...current.past, projectRef.current].slice(-100), future: current.future.slice(0, -1) });
+    lastHistoryEditRef.current = 0;
+    restoreProject(next);
+  };
+
+  useEffect(() => {
+    let active = true;
+    readLocalProject().then((saved) => {
+      if (!active) return;
+      if (saved) replaceProject(saved);
+      setReady(true);
+      setSaveState('Saved on this device');
+    }).catch(() => {
+      if (!active) return;
+      setReady(true);
+      setSaveState('Local autosave unavailable');
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    setSaveState('Saving locally');
+    const timeout = window.setTimeout(() => {
+      writeLocalProject(project).then(() => setSaveState('Saved on this device')).catch(() => setSaveState('Could not save locally'));
+    }, 350);
+    return () => window.clearTimeout(timeout);
+  }, [project, ready]);
+
+  useEffect(() => {
+    if (!drag) return;
+    const handleMove = (event: PointerEvent) => {
+      const rawDelta = ((event.clientX - drag.originX) / scale) * TICKS_PER_SECOND;
+      const delta = Math.round(rawDelta / seconds(SNAP_SECONDS)) * seconds(SNAP_SECONDS);
+      const rowDelta = drag.mode === 'move' ? Math.round((event.clientY - drag.originY) / drag.rowHeight) : 0;
+      if (drag.kind === 'scene') {
+        const originalScenes = drag.originProject.scenes.filter((scene) => drag.ids.includes(scene.id));
+        const moveDelta = Math.max(delta, -Math.min(...originalScenes.map((scene) => scene.start)));
+        commitProject({
+          ...projectRef.current,
+          updatedAt: new Date().toISOString(),
+          scenes: projectRef.current.scenes.map((scene) => {
+            if (!drag.ids.includes(scene.id)) return scene;
+            const original = drag.originProject.scenes.find((item) => item.id === scene.id);
+            if (!original) return scene;
+            if (drag.mode === 'move') {
+              const track = rowDelta === 0 ? original.track : Math.max(0, drag.originRows[scene.id] + rowDelta);
+              return { ...scene, start: original.start + moveDelta, track };
+            }
+            if (drag.mode === 'start') {
+              const start = Math.max(0, Math.min(drag.originStart + delta, drag.originEnd - seconds(1)));
+              return { ...scene, start, duration: drag.originEnd - start };
+            }
+            return { ...scene, duration: Math.max(seconds(1), drag.originEnd + delta - scene.start) };
+          }),
+        }, false);
+      } else {
+        const originalLoops = drag.originProject.loops.filter((loop) => drag.ids.includes(loop.id));
+        const moveDelta = Math.max(delta, -Math.min(...originalLoops.map((loop) => loop.start)));
+        commitProject({
+          ...projectRef.current,
+          updatedAt: new Date().toISOString(),
+          loops: projectRef.current.loops.map((loop) => {
+            if (!drag.ids.includes(loop.id)) return loop;
+            const original = drag.originProject.loops.find((item) => item.id === loop.id);
+            if (!original) return loop;
+            if (drag.mode === 'move') {
+              const track = rowDelta === 0 ? original.track : Math.max(0, drag.originRows[loop.id] + rowDelta);
+              return { ...loop, start: original.start + moveDelta, end: original.end + moveDelta, track };
+            }
+            if (drag.mode === 'start') return { ...loop, start: Math.max(0, Math.min(drag.originStart + delta, loop.end - seconds(1))) };
+            return { ...loop, end: Math.max(loop.start + seconds(1), drag.originEnd + delta) };
+          }),
+        }, false);
+      }
+    };
+    const handleUp = () => {
+      if (projectRef.current !== drag.originProject) {
+        recordHistory(drag.originProject, false);
+        lastHistoryEditRef.current = 0;
+      }
+      setDrag(null);
+    };
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp, { once: true });
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+  }, [drag, scale]);
+
+  const selectedScene = selection?.kind === 'scene' ? project.scenes.find((scene) => scene.id === selection.id) : undefined;
+  const selectedLoop = selection?.kind === 'loop' ? project.loops.find((loop) => loop.id === selection.id) : undefined;
+  const timelineEnd = Math.max(0, ...project.scenes.map((scene) => scene.start + scene.duration), ...project.loops.map((loop) => loop.end));
+  const visibleSeconds = Math.max(75, Math.ceil((secondsFromTicks(timelineEnd) + 25) / 15) * 15);
+  const trackX = 132;
+  const timelineWidth = trackX + visibleSeconds * scale + 40;
+  const sceneRows = getSceneRows(project.scenes);
+  const sceneRowCount = Math.max(1, ...sceneRows.map(({ row }) => row + 1));
+  const loopRows = getLoopRows(project.loops);
+  const loopRowCount = Math.max(2, ...loopRows.map(({ row }) => row + 1));
+  const sceneTagRows = getSceneTagRows(project.scenes);
+  const sceneTagRowCount = Math.max(0, ...sceneTagRows.map(({ row }) => row + 1));
+  const sceneTagRowHeight = 18;
+  const sceneTop = 74 + Math.max(0, sceneTagRowCount - 1) * sceneTagRowHeight;
+  const sceneRowHeight = 106;
+  const sceneHeight = sceneRowCount * sceneRowHeight;
+  const loopsTop = sceneTop + sceneHeight + 49;
+  const loopRowHeight = 67;
+  const timelineHeight = loopsTop + loopRowCount * loopRowHeight + 26;
+  const rulerStep = scale >= 10 ? 5 : 10;
+  const selectedCategory = selectedLoop && project.categories.find((category) => category.id === selectedLoop.categoryId);
+
+  const addScene = () => {
+    const scene: Scene = {
+      id: makeId(), title: 'New scene', summary: '',
+      tags: [],
+      start: Math.ceil(timelineEnd / seconds(1)) * seconds(1), duration: seconds(12),
+    };
+    updateProject((current) => ({ ...current, scenes: [...current.scenes, scene] }));
+    selectOne('scene', scene.id);
+  };
+  const addLoop = () => {
+    const start = selectedScene?.start ?? 0;
+    const loop: Loop = {
+      id: makeId(), title: 'New loop', description: '', start,
+      end: start + seconds(12), categoryId: project.categories[0]?.id ?? 'question',
+    };
+    updateProject((current) => ({ ...current, loops: [...current.loops, loop] }));
+    selectOne('loop', loop.id);
+    setView('timeline');
+  };
+  const deleteSelection = () => {
+    if (!selection) return;
+    if (selection.kind === 'scene') {
+      const ids = new Set(selectionGroup?.kind === 'scene' ? selectionGroup.ids : [selection.id]);
+      updateProject((current) => ({ ...current, scenes: current.scenes.filter((scene) => !ids.has(scene.id)) }));
+    } else {
+      const ids = new Set(selectionGroup?.kind === 'loop' ? selectionGroup.ids : [selection.id]);
+      updateProject((current) => ({ ...current, loops: current.loops.filter((loop) => !ids.has(loop.id)) }));
+    }
+    clearSelection();
+  };
+  const setSceneField = (key: 'title' | 'summary' | 'tags' | 'start' | 'duration', value: string) => {
+    if (!selectedScene) return;
+    updateProject((current) => ({
+      ...current,
+      scenes: current.scenes.map((scene) => {
+        if (scene.id !== selectedScene.id) return scene;
+        if (key === 'start' || key === 'duration') {
+          const number = Number(value);
+          if (!Number.isFinite(number) || number < 0 || (key === 'duration' && number < 1)) return scene;
+          return { ...scene, [key]: seconds(number) };
+        }
+        if (key === 'tags') {
+          const tags = value.split(',').map((tag) => tag.trim()).filter(Boolean);
+          return { ...scene, tags: [...new Set(tags)] };
+        }
+        return { ...scene, [key]: value };
+      }),
+    }));
+  };
+  const setLoopField = (key: 'title' | 'description' | 'start' | 'end' | 'categoryId', value: string) => {
+    if (!selectedLoop) return;
+    updateProject((current) => ({
+      ...current,
+      loops: current.loops.map((loop) => {
+        if (loop.id !== selectedLoop.id) return loop;
+        if (key === 'start' || key === 'end') {
+          const number = Number(value);
+          if (!Number.isFinite(number) || number < 0) return loop;
+          const ticks = seconds(number);
+          if (key === 'start') return { ...loop, start: Math.min(ticks, loop.end - seconds(1)) };
+          return { ...loop, end: Math.max(ticks, loop.start + seconds(1)) };
+        }
+        return { ...loop, [key]: value };
+      }),
+    }));
+  };
+  const addCategory = () => {
+    const label = categoryDraft.trim();
+    if (!label) return;
+    const category: Category = { id: makeId(), label, color: categoryColors[project.categories.length % categoryColors.length] };
+    updateProject((current) => ({ ...current, categories: [...current.categories, category] }));
+    if (selectedLoop) setLoopField('categoryId', category.id);
+    setCategoryDraft('');
+    setCategoryDraftOpen(false);
+  };
+  const startDrag = (event: React.PointerEvent, kind: 'scene' | 'loop', id: string, mode: DragState['mode'], start: number, end: number, row: number) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (mode === 'move' && event.shiftKey) {
+      toggleMultiSelection(kind, id);
+      return;
+    }
+    let ids = [id];
+    if (mode === 'move' && selection?.kind === kind && selectionGroup?.kind === kind && selectionGroup.ids.includes(id)) {
+      ids = selectionGroup.ids;
+    } else {
+      selectOne(kind, id);
+    }
+    const originRows: Record<string, number> = {};
+    for (const selectedId of ids) {
+      originRows[selectedId] = kind === 'scene'
+        ? sceneRows.find((item) => item.scene.id === selectedId)?.row ?? row
+        : loopRows.find((item) => item.loop.id === selectedId)?.row ?? row;
+    }
+    setDrag({ kind, id, ids, mode, originX: event.clientX, originY: event.clientY, originStart: start, originEnd: end, rowHeight: kind === 'scene' ? sceneRowHeight : loopRowHeight, originRows, originProject: projectRef.current });
+  };
+
+  const importProject = async (file: File) => {
+    try {
+      const parsed = ProjectSchema.safeParse(JSON.parse(await file.text()));
+      if (!parsed.success) throw new Error('Invalid project');
+      replaceProject(parsed.data);
+      clearSelection();
+      setMessage('Project opened');
+    } catch {
+      setMessage('That file is not a valid Looper project.');
+    }
+  };
+  const openProjectFile = async () => {
+    const picker = (window as WindowWithFilePickers).showOpenFilePicker;
+    if (!picker) { fileInput.current?.click(); return; }
+    try {
+      const [handle] = await picker({ multiple: false, types: [{ description: 'Looper project', accept: { 'application/json': ['.json'] } }] });
+      await importProject(await handle.getFile());
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      setMessage('Could not open that project file.');
+    }
+  };
+  const saveProjectFile = async () => {
+    const contents = JSON.stringify(project, null, 2);
+    const filename = `${project.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'looper-project'}.json`;
+    const picker = (window as WindowWithFilePickers).showSaveFilePicker;
+    if (picker) {
+      try {
+        const handle = await picker({ suggestedName: filename, types: [{ description: 'Looper project', accept: { 'application/json': ['.json'] } }] });
+        const writable = await handle.createWritable();
+        await writable.write(contents);
+        await writable.close();
+        setMessage('Project saved as JSON');
+        return;
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        setMessage('Could not save the project file.');
+        return;
+      }
+    }
+    const blobUrl = URL.createObjectURL(new Blob([contents], { type: 'application/json' }));
+    const anchor = document.createElement('a');
+    anchor.href = blobUrl;
+    anchor.download = filename;
+    anchor.click();
+    URL.revokeObjectURL(blobUrl);
+    setMessage('Project downloaded as JSON');
+  };
+  const newProject = () => {
+    const fresh = createSampleProject();
+    fresh.title = 'Untitled project';
+    fresh.scenes = [];
+    fresh.loops = [];
+    replaceProject(fresh);
+    clearSelection();
+    setView('timeline');
+    setMessage('New project created');
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+        const canRestore = event.shiftKey ? historyRef.current.future.length > 0 : historyRef.current.past.length > 0;
+        if (canRestore) {
+          event.preventDefault();
+          if (event.shiftKey) redo();
+          else undo();
+        }
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y' && historyRef.current.future.length > 0) {
+        event.preventDefault();
+        redo();
+        return;
+      }
+      if ((event.key === 'Backspace' || event.key === 'Delete') && selection) {
+        const target = event.target as HTMLElement;
+        if (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+        event.preventDefault();
+        deleteSelection();
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        void saveProjectFile();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <div className="brand-mark"><CircleDot size={18} strokeWidth={2.4} /></div>
+          <span className="brand-name">looper<span>.</span></span><span className="brand-divider" /><span className="brand-edition">STORY STUDIO</span>
+        </div>
+        <div className="project-name-wrap">
+          <input aria-label="Project name" className="project-name" value={project.title} onChange={(event) => updateProject((current) => ({ ...current, title: event.target.value }))} />
+          <ChevronRight className="project-chevron" size={14} />
+          <span className="save-indicator"><span className={`save-dot ${saveState.includes('Could not') || saveState.includes('unavailable') ? 'save-dot-warn' : ''}`} />{message || saveState}</span>
+        </div>
+        <div className="top-actions">
+          <button className="button button-quiet" title="Create a new project" onClick={newProject}><FilePlus2 size={15} /><span>New</span></button>
+          <button className="button button-quiet" title="Open a Looper JSON project" onClick={() => void openProjectFile()}><FolderOpen size={15} /><span>Open</span></button>
+          <button className="button button-primary" title="Save a JSON project file" onClick={() => void saveProjectFile()}><Save size={15} /><span>Save JSON</span></button>
+          <input ref={fileInput} className="visually-hidden" type="file" accept="application/json,.json" onChange={(event) => {
+            const file = event.target.files?.[0];
+            if (file) void importProject(file);
+            event.target.value = '';
+          }} />
+        </div>
+      </header>
+
+      <div className="workspace">
+        <aside className="outline-panel">
+          <div className="panel-heading"><div><span className="eyebrow">PROJECT MAP</span><h2>Outline</h2></div></div>
+          <div className="outline-section-title"><span>SCENES</span><span className="outline-section-actions"><span className="count-pill">{String(project.scenes.length).padStart(2, '0')}</span><button className="icon-button subtle-icon outline-add-item" title="Create scene" aria-label="Create scene" onClick={addScene}><Plus size={14} /></button></span></div>
+          <div className="outline-list">
+            {[...project.scenes].sort((a, b) => a.start - b.start).map((scene, index) => (
+              <button key={scene.id} className={`outline-item ${isSelected('scene', scene.id) ? 'outline-item-selected' : ''}`} onClick={(event) => { if (event.shiftKey) toggleMultiSelection('scene', scene.id); else selectOne('scene', scene.id); setView('timeline'); }}>
+                <span className="outline-index">{String(index + 1).padStart(2, '0')}</span><span className="outline-copy"><strong>{scene.title || 'Untitled scene'}</strong><small>{formatClock(scene.start)} <span>·</span> {formatClock(scene.start + scene.duration)}</small>{scene.tags.length > 0 && <span className="scene-tags">{scene.tags.map((tag) => <span className="scene-tag" key={tag}>{tag}</span>)}</span>}</span>
+              </button>
+            ))}
+            {project.scenes.length === 0 && <p className="empty-note">Your scene sequence starts here.</p>}
+          </div>
+          <div className="outline-section-title loop-outline-heading"><span>LOOPS</span><span className="outline-section-actions"><span className="count-pill count-pill-coral">{String(project.loops.length).padStart(2, '0')}</span><button className="icon-button subtle-icon outline-add-item" title="Create loop" aria-label="Create loop" onClick={addLoop}><Plus size={14} /></button></span></div>
+          <div className="outline-list loop-outline-list">
+            {[...project.loops].sort((a, b) => a.start - b.start).map((loop) => {
+              const category = project.categories.find((item) => item.id === loop.categoryId);
+              return <button key={loop.id} className={`outline-item loop-outline-item ${isSelected('loop', loop.id) ? 'outline-item-selected' : ''}`} onClick={(event) => { if (event.shiftKey) toggleMultiSelection('loop', loop.id); else selectOne('loop', loop.id); setView('timeline'); }}>
+                <span className="loop-color-dot" style={{ background: category?.color ?? '#718078' }} /><span className="outline-copy"><strong>{loop.title || 'Untitled loop'}</strong><small>{category?.label ?? 'Uncategorised'} <span>·</span> {formatClock(loop.start)}–{formatClock(loop.end)}</small></span>
+              </button>;
+            })}
+            {project.loops.length === 0 && <p className="empty-note">Open a question, idea, or visual thread.</p>}
+          </div>
+          <div className="outline-footer"><span className="footer-mark"><Move size={13} /></span><span>Shape the story in time.</span></div>
+        </aside>
+
+        <main className="editor-panel">
+          <div className="editor-heading">
+            <div className="editor-title-block"><span className="eyebrow">STORY STRUCTURE <span className="eyebrow-dot">/</span> {String(project.scenes.length).padStart(2, '0')} SCENES <span className="eyebrow-dot">/</span> {String(project.loops.length).padStart(2, '0')} LOOPS</span><h1>{view === 'timeline' ? 'Timeline' : 'Loop index'}<span className="heading-period">.</span></h1></div>
+            <div className="editor-toolbar">
+              <div className="view-switch" role="tablist" aria-label="Editor view">
+                <button role="tab" aria-selected={view === 'timeline'} className={view === 'timeline' ? 'view-tab view-tab-active' : 'view-tab'} onClick={() => setView('timeline')}><Film size={14} />Timeline</button>
+                <button role="tab" aria-selected={view === 'loops'} className={view === 'loops' ? 'view-tab view-tab-active' : 'view-tab'} onClick={() => setView('loops')}><LayoutList size={14} />Loops</button>
+              </div>
+              <button className="icon-button zoom-button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={history.past.length === 0} onClick={undo}><Undo2 size={15} /></button><button className="icon-button zoom-button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled={history.future.length === 0} onClick={redo}><Redo2 size={15} /></button>
+              <span className="toolbar-divider" />
+              <div className="zoom-tools" aria-label="Timeline zoom controls">
+                <button className="icon-button zoom-button" title="Zoom out" aria-label="Zoom out" onClick={() => setScale((current) => Math.max(5, current - 2))}><Minus size={15} /></button><span className="zoom-label">{Math.round((scale / 12) * 100)}%</span><button className="icon-button zoom-button" title="Zoom in" aria-label="Zoom in" onClick={() => setScale((current) => Math.min(28, current + 2))}><Plus size={15} /></button><button className="icon-button zoom-button fit-button" title="Fit timeline" aria-label="Fit timeline" onClick={() => setScale(12)}><Maximize2 size={14} /></button>
+              </div>
+              <span className="toolbar-divider action-divider" />
+              <button className="button button-add-scene" onClick={addScene}><Plus size={15} /><span>Scene</span></button><button className="button button-add-loop" onClick={addLoop}><Plus size={15} /><span>Loop</span></button>
+            </div>
+          </div>
+
+          {view === 'timeline' ? <div className="timeline-frame">
+            <div className="timeline-legend"><span><i className="legend-scene" />SCENES</span><span><i className="legend-loop" />LOOP SPANS</span><span className="legend-hint"><Move size={12} /> Drag to move or change track <b>·</b> Shift-click to select <b>·</b> Pull an edge to trim</span></div>
+            <div className="timeline-scroll">
+              <svg className="timeline-svg" width={timelineWidth} height={timelineHeight} viewBox={`0 0 ${timelineWidth} ${timelineHeight}`} role="img" aria-label="Interactive scene, tag, and loop timeline">
+                <rect x="0" y="0" width={timelineWidth} height={timelineHeight} fill="#f5f7f3" /><rect x="0" y="0" width={timelineWidth} height="51" fill="#f9faf8" /><line x1="0" y1="50.5" x2={timelineWidth} y2="50.5" stroke="#dfe4dd" />
+                {Array.from({ length: Math.floor(visibleSeconds / rulerStep) + 1 }, (_, index) => {
+                  const time = index * rulerStep; const x = trackX + time * scale;
+                  return <g key={time}><line x1={x} y1="0" x2={x} y2={timelineHeight} stroke={time === 0 ? '#b9c4bb' : '#e5e9e3'} strokeDasharray={time === 0 ? undefined : '2 5'} /><text x={x + 5} y="31" className="ruler-label">{formatClock(seconds(time))}</text></g>;
+                })}
+                {sceneTagRows.map(({ tag, start, end, row }, index) => {
+                  const x = trackX + secondsFromTicks(start) * scale;
+                  const width = Math.max(1, secondsFromTicks(end - start) * scale - 2);
+                  const y = 54 + row * sceneTagRowHeight;
+                  const clipId = `scene-tag-text-${index}`;
+                  return <g key={`${tag}-${start}-${end}`}>
+                    <title>{tag}</title>
+                    <defs><clipPath id={clipId}><rect x={x + 7} y={y} width={Math.max(0, width - 12)} height="15" /></clipPath></defs>
+                    <rect x={x + 1} y={y} width={width} height="15" rx="7.5" className="scene-tag-span-bg" />
+                    <text x={x + 7} y={y + 10.5} className="scene-tag-span-text" clipPath={`url(#${clipId})`}>{tag}</text>
+                  </g>;
+                })}
+                <text x="18" y={sceneTop + 18} className="track-kicker">01 / STORY</text><text x="18" y={sceneTop + 39} className="track-title">Scenes</text><text x="18" y={sceneTop + 58} className="track-caption">ordered beats</text>
+                {Array.from({ length: sceneRowCount }, (_, row) => {
+                  const y = sceneTop + row * sceneRowHeight;
+                  return <g key={row}><rect x={trackX} y={y} width={timelineWidth - trackX} height={sceneRowHeight - 4} fill={row % 2 === 0 ? '#edf0ea' : '#f0f2ed'} rx="5" />{sceneRowCount > 1 && <text x={trackX + 10} y={y + 17} className="scene-lane-label">{String(row + 1).padStart(2, '0')}</text>}</g>;
+                })}
+                {sceneRows.map(({ scene, row }, index) => {
+                  const x = trackX + secondsFromTicks(scene.start) * scale;
+                  const width = Math.max(54, secondsFromTicks(scene.duration) * scale);
+                  const rowTop = sceneTop + row * sceneRowHeight;
+                  const cardY = rowTop + 7;
+                  const selected = isSelected('scene', scene.id);
+                  return <g key={scene.id} className={`timeline-block scene-block ${selected ? 'timeline-block-selected' : ''}`} onPointerDown={(event) => startDrag(event, 'scene', scene.id, 'move', scene.start, scene.start + scene.duration, row)}>
+                    <defs><clipPath id={`scene-text-${scene.id}`}><rect x={x + 14} y={cardY + 10} width={Math.max(0, width - 26)} height="62" /></clipPath></defs>
+                    <rect x={x} y={cardY} width={width} height={sceneRowHeight - 14} rx="6" className="scene-block-bg" />
+                    <text x={x + 14} y={rowTop + 31} className="block-index">SCENE {String(index + 1).padStart(2, '0')}</text><text x={x + 14} y={rowTop + 55} className="scene-block-title" clipPath={`url(#scene-text-${scene.id})`}><title>{scene.title || 'Untitled scene'}</title>{scene.title || 'Untitled scene'}</text>
+                    {width > 125 && <text x={x + 14} y={rowTop + 74} className="scene-block-summary" clipPath={`url(#scene-text-${scene.id})`}><title>{scene.summary || 'Add a beat description'}</title>{scene.summary || 'Add a beat description'}</text>}<text x={x + 14} y={rowTop + 91} className="block-duration">{formatClock(scene.start)} <tspan className="block-time-separator">—</tspan> {formatClock(scene.start + scene.duration)}</text>
+                    <rect x={x - 4} y={cardY} width="12" height={sceneRowHeight - 14} className="resize-hit-area resize-hit-left" onPointerDown={(event) => startDrag(event, 'scene', scene.id, 'start', scene.start, scene.start + scene.duration, row)} /><rect x={x + width - 8} y={cardY} width="12" height={sceneRowHeight - 14} className="resize-hit-area resize-hit-right" onPointerDown={(event) => startDrag(event, 'scene', scene.id, 'end', scene.start, scene.start + scene.duration, row)} />
+                  </g>;
+                })}
+                <line x1="0" y1={sceneTop + sceneHeight + 20} x2={timelineWidth} y2={sceneTop + sceneHeight + 20} stroke="#dfe4dd" /><text x="18" y={loopsTop + 15} className="track-kicker">02 / THREADS</text><text x="18" y={loopsTop + 36} className="track-title">Loops</text><text x="18" y={loopsTop + 55} className="track-caption">open → close</text>
+                {Array.from({ length: loopRowCount }, (_, row) => <g key={row}><rect x={trackX} y={loopsTop + row * loopRowHeight} width={timelineWidth - trackX} height={loopRowHeight - 4} fill={row % 2 === 0 ? '#edf0ea' : '#f0f2ed'} rx="4" /><text x={trackX + 10} y={loopsTop + row * loopRowHeight + 16} className="loop-lane-label">{String(row + 1).padStart(2, '0')}</text></g>)}
+                {loopRows.map(({ loop, row }) => {
+                  const category = project.categories.find((item) => item.id === loop.categoryId);
+                  const x = trackX + secondsFromTicks(loop.start) * scale;
+                  const width = Math.max(46, secondsFromTicks(loop.end - loop.start) * scale);
+                  const y = loopsTop + row * loopRowHeight + 8;
+                  const selected = isSelected('loop', loop.id);
+                  return <g key={loop.id} className={`timeline-block loop-block ${selected ? 'timeline-block-selected' : ''}`} onPointerDown={(event) => startDrag(event, 'loop', loop.id, 'move', loop.start, loop.end, row)}>
+                    <defs><clipPath id={`loop-text-${loop.id}`}><rect x={x + 18} y={y + 7} width={Math.max(0, width - 28)} height="36" /></clipPath></defs>
+                    <rect x={x} y={y} width={width} height={loopRowHeight - 22} rx="5" fill={`${category?.color ?? '#718078'}24`} stroke={category?.color ?? '#718078'} strokeOpacity="0.7" className="loop-block-bg" /><rect x={x + 8} y={y + 8} width="3" height={loopRowHeight - 38} rx="1.5" fill={category?.color ?? '#718078'} />
+                    <text x={x + 18} y={y + 22} className="loop-block-title" clipPath={`url(#loop-text-${loop.id})`}><title>{loop.title || 'Untitled loop'}</title>{loop.title || 'Untitled loop'}</text>{width > 122 && <text x={x + 18} y={y + 39} className="loop-block-category" fill={category?.color ?? '#718078'} clipPath={`url(#loop-text-${loop.id})`}>{category?.label ?? 'Uncategorised'} <tspan fill="#77817a">· {formatClock(loop.start)}–{formatClock(loop.end)}</tspan></text>}
+                    <rect x={x - 5} y={y} width="12" height={loopRowHeight - 22} className="resize-hit-area resize-hit-left" onPointerDown={(event) => startDrag(event, 'loop', loop.id, 'start', loop.start, loop.end, row)} /><rect x={x + width - 7} y={y} width="12" height={loopRowHeight - 22} className="resize-hit-area resize-hit-right" onPointerDown={(event) => startDrag(event, 'loop', loop.id, 'end', loop.start, loop.end, row)} />
+                  </g>;
+                })}
+                {project.scenes.length === 0 && project.loops.length === 0 && <text x={trackX + 24} y={sceneTop + 61} className="empty-timeline-label">Add a scene or loop to begin shaping your story.</text>}
+              </svg>
+            </div>
+            <div className="timeline-footnote"><Clock3 size={13} /><span>Timeline time</span><span className="footnote-separator">/</span><span>Snap: 0.5 sec</span><span className="footnote-right">Gaps are story space, not missing data.</span></div>
+          </div> : <div className="loop-index-view">
+            <div className="loop-index-intro"><div><span className="eyebrow">INDEPENDENT STORY THREADS</span><h2>Every open thread, in one place.</h2></div><span className="index-total">{String(project.loops.length).padStart(2, '0')} <small>LOOPS</small></span></div>
+            {project.categories.map((category) => {
+              const categoryLoops = project.loops.filter((loop) => loop.categoryId === category.id).sort((a, b) => a.start - b.start);
+              if (categoryLoops.length === 0) return null;
+              return <section className="loop-category-section" key={category.id}><div className="category-heading"><span className="category-swatch" style={{ background: category.color }} /><h3>{category.label}</h3><span>{String(categoryLoops.length).padStart(2, '0')}</span></div><div className="loop-table">
+                {categoryLoops.map((loop) => <button key={loop.id} className={`loop-table-row ${isSelected('loop', loop.id) ? 'loop-table-row-selected' : ''}`} onClick={(event) => { if (event.shiftKey) toggleMultiSelection('loop', loop.id); else selectOne('loop', loop.id); }}><span className="loop-table-name">{loop.title || 'Untitled loop'}<small>{loop.description || 'No notes yet'}</small></span><span className="loop-table-time">{formatClock(loop.start)} <i /> {formatClock(loop.end)}</span><span className="loop-table-duration">{formatSecondsInput(loop.end - loop.start)}s</span><ChevronRight size={15} /></button>)}
+              </div></section>;
+            })}
+            {project.loops.length === 0 && <div className="empty-index"><CircleDot size={24} /><strong>No loops yet</strong><span>Create a loop to mark an open question, visual thread, or build.</span><button className="button button-add-loop" onClick={addLoop}><Plus size={15} />Create a loop</button></div>}
+          </div>}
+        </main>
+
+        <aside className="inspector-panel">
+          <div className="inspector-heading"><div><span className="eyebrow">DETAILS</span><h2>Inspector</h2></div><button className="icon-button subtle-icon" title="Clear selection" aria-label="Clear selection" onClick={clearSelection}><X size={15} /></button></div>
+          {selectionGroup && selectionGroup.ids.length > 1 ? <div className="inspector-content">
+            <div className="inspector-object-type"><span className={`object-icon ${selectionGroup.kind === 'scene' ? 'scene-object-icon' : 'loop-object-icon'}`}>{selectionGroup.kind === 'scene' ? <Film size={15} /> : <CircleDot size={15} />}</span><span>{selectionGroup.kind === 'scene' ? 'SCENES' : 'LOOPS'}</span><span className="object-id">{selectionGroup.ids.length} SELECTED</span></div>
+            <div className="selection-summary"><strong>{selectionGroup.ids.length} {selectionGroup.kind === 'scene' ? 'scenes' : 'loops'} selected</strong></div>
+            <button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete selected</button>
+          </div> : selectedScene ? <div className="inspector-content">
+            <div className="inspector-object-type"><span className="object-icon scene-object-icon"><Film size={15} /></span><span>SCENE</span><span className="object-id">{selectedScene.id.slice(0, 6).toUpperCase()}</span></div>
+            <label className="field-label">Scene title<input className="text-field title-field" value={selectedScene.title} onChange={(event) => setSceneField('title', event.target.value)} /></label>
+            <label className="field-label">Beat notes<textarea className="text-field notes-field" rows={4} placeholder="What happens in this scene?" value={selectedScene.summary} onChange={(event) => setSceneField('summary', event.target.value)} /></label>
+            <label className="field-label">Tags <span>(comma-separated)</span><input className="text-field" placeholder="intro, setup, outro" value={selectedScene.tags.join(', ')} onChange={(event) => setSceneField('tags', event.target.value)} /></label>
+            <div className="field-row"><label className="field-label">Start <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedScene.start)} onChange={(event) => setSceneField('start', event.target.value)} /></label><label className="field-label">Duration <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedScene.duration)} onChange={(event) => setSceneField('duration', event.target.value)} /></label></div>
+            <div className="inspector-info"><span className="info-icon"><Check size={13} /></span><span>Media can be attached to this scene later.</span></div><button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete scene</button>
+          </div> : selectedLoop ? <div className="inspector-content">
+            <div className="inspector-object-type"><span className="object-icon loop-object-icon" style={{ color: selectedCategory?.color }}><CircleDot size={15} /></span><span>LOOP</span><span className="object-id">{selectedLoop.id.slice(0, 6).toUpperCase()}</span></div>
+            <label className="field-label">Loop title<input className="text-field title-field" value={selectedLoop.title} onChange={(event) => setLoopField('title', event.target.value)} /></label>
+            <label className="field-label">What opens here?<textarea className="text-field notes-field" rows={4} placeholder="Describe the thread or payoff." value={selectedLoop.description} onChange={(event) => setLoopField('description', event.target.value)} /></label>
+            <label className="field-label">Category</label><div className="category-select-wrap"><span className="category-swatch" style={{ background: selectedCategory?.color ?? '#718078' }} /><select className="text-field category-select" value={selectedLoop.categoryId} onChange={(event) => setLoopField('categoryId', event.target.value)}>{project.categories.map((category) => <option value={category.id} key={category.id}>{category.label}</option>)}</select></div>
+            {categoryDraftOpen ? <div className="new-category-row"><input autoFocus className="text-field" placeholder="New category" value={categoryDraft} onChange={(event) => setCategoryDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') addCategory(); if (event.key === 'Escape') setCategoryDraftOpen(false); }} /><button className="icon-button confirm-category" title="Add category" aria-label="Add category" onClick={addCategory}><Check size={15} /></button></div> : <button className="add-category-link" onClick={() => setCategoryDraftOpen(true)}><Plus size={13} />Create category</button>}
+            <div className="field-row loop-time-fields"><label className="field-label">Opens <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedLoop.start)} onChange={(event) => setLoopField('start', event.target.value)} /></label><label className="field-label">Closes <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedLoop.end)} onChange={(event) => setLoopField('end', event.target.value)} /></label></div>
+            <div className="loop-duration-card"><span>OPEN DURATION</span><strong>{formatSecondsInput(selectedLoop.end - selectedLoop.start)}<small> sec</small></strong></div><button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete loop</button>
+          </div> : <div className="inspector-empty"><div className="inspector-empty-mark"><CircleDot size={21} /></div><strong>Select a scene or loop</strong><span>Its timing, notes, and category will be ready to edit here.</span></div>}
+          <div className="inspector-bottom"><span className="inspector-bottom-icon"><Film size={13} /></span><span>VIDEO ASSETS</span><small>Not linked yet</small></div>
+        </aside>
+      </div>
+      <div className="statusbar"><div><span className="status-indicator" />LOCAL PROJECT FILE <span className="status-separator">/</span> JSON v1</div><div><span>TIMEBASE</span><strong>120,000 ticks / sec</strong><span className="status-separator">/</span><span className="status-draft">STORYBOARD MODE</span></div></div>
+    </div>
+  );
+}
+
+export default App;
