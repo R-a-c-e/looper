@@ -22,8 +22,7 @@ import { z } from 'zod';
 
 const TICKS_PER_SECOND = 120_000;
 const SNAP_SECONDS = 0.5;
-const DATABASE_NAME = 'looper-studio';
-const STORE_NAME = 'projects';
+const PROJECT_ENDPOINT = '/api/project';
 
 const CategorySchema = z.object({ id: z.string(), label: z.string().min(1), color: z.string() });
 const PersonSchema = z.object({ id: z.string(), name: z.string().min(1) });
@@ -119,7 +118,9 @@ function formatClock(ticks: number) {
 }
 
 const formatSecondsInput = (ticks: number) => Number(secondsFromTicks(ticks).toFixed(1));
-const makeId = () => crypto.randomUUID();
+// crypto.randomUUID only exists on HTTPS/localhost; fall back to getRandomValues on plain HTTP.
+const makeId = () => crypto.randomUUID?.() ?? '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) =>
+  (Number(c) ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))).toString(16));
 const getDefaultTagColor = (tag: string) => {
   let hash = 0;
   for (const character of tag) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
@@ -173,38 +174,21 @@ function createSampleProject(): Project {
   };
 }
 
-function openDatabase() {
-  return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DATABASE_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+async function readServerProject() {
+  const response = await fetch(PROJECT_ENDPOINT, { cache: 'no-store' });
+  if (response.status === 404) return undefined;
+  if (!response.ok) throw new Error(`Load failed: ${response.status}`);
+  const parsed = ProjectSchema.safeParse(await response.json());
+  return parsed.success ? parsed.data : undefined;
 }
 
-async function readLocalProject() {
-  const database = await openDatabase();
-  return new Promise<Project | undefined>((resolve, reject) => {
-    const transaction = database.transaction(STORE_NAME, 'readonly');
-    const request = transaction.objectStore(STORE_NAME).get('active');
-    request.onsuccess = () => {
-      const parsed = ProjectSchema.safeParse(request.result);
-      resolve(parsed.success ? parsed.data : undefined);
-    };
-    request.onerror = () => reject(request.error);
-    transaction.oncomplete = () => database.close();
-    transaction.onerror = () => database.close();
+async function writeServerProject(project: Project) {
+  const response = await fetch(PROJECT_ENDPOINT, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(project),
   });
-}
-
-async function writeLocalProject(project: Project) {
-  const database = await openDatabase();
-  return new Promise<void>((resolve, reject) => {
-    const transaction = database.transaction(STORE_NAME, 'readwrite');
-    transaction.objectStore(STORE_NAME).put(project, 'active');
-    transaction.oncomplete = () => { database.close(); resolve(); };
-    transaction.onerror = () => { database.close(); reject(transaction.error); };
-  });
+  if (!response.ok) throw new Error(`Save failed: ${response.status}`);
 }
 
 function getLoopRows(loops: Loop[]) {
@@ -262,7 +246,7 @@ function getSceneTagRows(scenes: Scene[]) {
 function App() {
   const [project, setProject] = useState<Project>(createSampleProject);
   const [ready, setReady] = useState(false);
-  const [saveState, setSaveState] = useState('Loading local project');
+  const [saveState, setSaveState] = useState('Loading project');
   const [selection, setSelection] = useState<Selection>({ kind: 'loop', id: 'l1' });
   const [selectionGroup, setSelectionGroup] = useState<SelectionGroup>({ kind: 'loop', ids: ['l1'] });
   const [view, setView] = useState<'timeline' | 'loops'>('timeline');
@@ -367,24 +351,24 @@ function App() {
 
   useEffect(() => {
     let active = true;
-    readLocalProject().then((saved) => {
+    readServerProject().then((saved) => {
       if (!active) return;
       if (saved) replaceProject(saved);
       setReady(true);
-      setSaveState('Saved on this device');
+      setSaveState('Saved to server');
     }).catch(() => {
+      // Don't enable autosave: an unreachable server must not be overwritten with the sample project.
       if (!active) return;
-      setReady(true);
-      setSaveState('Local autosave unavailable');
+      setSaveState('Server unavailable, not saving');
     });
     return () => { active = false; };
   }, []);
 
   useEffect(() => {
     if (!ready) return;
-    setSaveState('Saving locally');
+    setSaveState('Saving');
     const timeout = window.setTimeout(() => {
-      writeLocalProject(project).then(() => setSaveState('Saved on this device')).catch(() => setSaveState('Could not save locally'));
+      writeServerProject(project).then(() => setSaveState('Saved to server')).catch(() => setSaveState('Could not save to server'));
     }, 350);
     return () => window.clearTimeout(timeout);
   }, [project, ready]);
@@ -911,7 +895,7 @@ function App() {
           <div className="inspector-bottom"><span className="inspector-bottom-icon"><Film size={13} /></span><span>VIDEO ASSETS</span><small>Not linked yet</small></div>
         </aside>
       </div>
-      <div className="statusbar"><div><span className="status-indicator" />LOCAL PROJECT FILE <span className="status-separator">/</span> JSON v1</div><div><span>TIMEBASE</span><strong>120,000 ticks / sec</strong><span className="status-separator">/</span><span className="status-draft">STORYBOARD MODE</span></div></div>
+      <div className="statusbar"><div><span className="status-indicator" />SERVER PROJECT <span className="status-separator">/</span> JSON v1</div><div><span>TIMEBASE</span><strong>120,000 ticks / sec</strong><span className="status-separator">/</span><span className="status-draft">STORYBOARD MODE</span></div></div>
     </div>
   );
 }

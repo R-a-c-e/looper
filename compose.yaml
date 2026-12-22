@@ -1,0 +1,11 @@
+services:
+  looper:
+    build: .
+    image: looper:local
+    container_name: looper
+    restart: unless-stopped
+    user: "99:100"          # Unraid's nobody:users, so appdata files have normal ownership
+    ports:
+      - "8095:8095"         # host 8095 verified free (qBittorrent owns 8080)
+    volumes:
+      - /mnt/user/appdata/looper:/data   # project.json + backups/ live here
