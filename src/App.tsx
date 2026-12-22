@@ -19,10 +19,13 @@ import {
   X,
 } from 'lucide-react';
 import { z } from 'zod';
+import { mergeProjects } from './merge';
 
 const TICKS_PER_SECOND = 120_000;
 const SNAP_SECONDS = 0.5;
 const PROJECT_ENDPOINT = '/api/project';
+const EVENTS_ENDPOINT = '/api/events';
+const SAVE_RETRY_MS = 3000;
 
 const CategorySchema = z.object({ id: z.string(), label: z.string().min(1), color: z.string() });
 const PersonSchema = z.object({ id: z.string(), name: z.string().min(1) });
@@ -174,21 +177,34 @@ function createSampleProject(): Project {
   };
 }
 
-async function readServerProject() {
+// The server's copy of the project and its revision number; also the common ancestor for merges.
+type ServerState = { revision: number; project: Project | null };
+type SaveResult = { ok: true; revision: number } | { ok: false; revision: number; project: Project | null };
+
+const parseProject = (value: unknown) => {
+  if (value == null) return null;
+  const parsed = ProjectSchema.safeParse(value);
+  if (!parsed.success) throw new Error('Server sent an invalid project');
+  return parsed.data;
+};
+
+async function readServerProject(): Promise<ServerState> {
   const response = await fetch(PROJECT_ENDPOINT, { cache: 'no-store' });
-  if (response.status === 404) return undefined;
   if (!response.ok) throw new Error(`Load failed: ${response.status}`);
-  const parsed = ProjectSchema.safeParse(await response.json());
-  return parsed.success ? parsed.data : undefined;
+  const body = await response.json();
+  return { revision: Number(body.revision), project: parseProject(body.project) };
 }
 
-async function writeServerProject(project: Project) {
+async function writeServerProject(project: Project, baseRevision: number, clientId: string): Promise<SaveResult> {
   const response = await fetch(PROJECT_ENDPOINT, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(project),
+    body: JSON.stringify({ baseRevision, project, clientId }),
   });
+  const body = await response.json();
+  if (response.status === 409) return { ok: false, revision: Number(body.revision), project: parseProject(body.project) };
   if (!response.ok) throw new Error(`Save failed: ${response.status}`);
+  return { ok: true, revision: Number(body.revision) };
 }
 
 function getLoopRows(loops: Loop[]) {
@@ -262,6 +278,11 @@ function App() {
   const historyRef = useRef(history);
   const lastHistoryEditRef = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
+  const [clientId] = useState(makeId);
+  const [live, setLive] = useState(false);
+  const serverRef = useRef<ServerState>({ revision: 0, project: null });
+  const savingRef = useRef(false);
+  const retryTimerRef = useRef<number | undefined>(undefined);
 
   const setHistoryState = (next: ProjectHistory) => {
     historyRef.current = next;
@@ -349,29 +370,104 @@ function App() {
     restoreProject(next);
   };
 
+  // Apply a newer server version, keeping any edits this tab hasn't saved yet.
+  const applyRemote = (revision: number, remote: Project | null) => {
+    const server = serverRef.current;
+    if (!remote || revision <= server.revision) return;
+    const base = server.project;
+    const local = projectRef.current;
+    serverRef.current = { revision, project: remote };
+    // Rebase undo/redo onto the new version, so undo only steps back through this tab's own edits.
+    const current = historyRef.current;
+    if (base && (current.past.length > 0 || current.future.length > 0)) {
+      const rebase = (snapshot: Project) => mergeProjects(base, snapshot, remote, 'remote');
+      setHistoryState({ past: current.past.map(rebase), future: current.future.map(rebase) });
+    }
+    const merged = mergeProjects(base, local, remote, 'local');
+    if (merged !== local) restoreProject(merged);
+    // Local edits survived the merge: send them up on top of the new version.
+    if (merged !== remote) void latest.current.flushSave();
+  };
+
+  // Push this tab's project to the server. Only one save runs at a time; when it finishes,
+  // it checks again so edits made meanwhile are sent too.
+  const flushSave = async () => {
+    window.clearTimeout(retryTimerRef.current);
+    if (savingRef.current) return;
+    const sent = projectRef.current;
+    if (sent === serverRef.current.project) {
+      setSaveState('All changes synced');
+      return;
+    }
+    savingRef.current = true;
+    setSaveState('Saving');
+    let failed = false;
+    try {
+      const result = await writeServerProject(sent, serverRef.current.revision, clientId);
+      if (result.ok) {
+        // A newer version may already have arrived over the event stream; don't step back to this one.
+        if (result.revision > serverRef.current.revision) serverRef.current = { revision: result.revision, project: sent };
+      } else {
+        // Someone saved first: merge with their version, then applyRemote/the re-check below saves the result.
+        latest.current.applyRemote(result.revision, result.project);
+      }
+    } catch {
+      failed = true;
+      setSaveState('Could not save, retrying');
+    } finally {
+      savingRef.current = false;
+    }
+    if (failed) retryTimerRef.current = window.setTimeout(() => void latest.current.flushSave(), SAVE_RETRY_MS);
+    else void latest.current.flushSave();
+  };
+
+  // Event handlers and timers outlive renders; they call the latest versions through this ref.
+  const latest = useRef({ applyRemote, flushSave });
+  latest.current = { applyRemote, flushSave };
+
   useEffect(() => {
     let active = true;
-    readServerProject().then((saved) => {
+    readServerProject().then((server) => {
       if (!active) return;
-      if (saved) replaceProject(saved);
+      serverRef.current = server;
+      if (server.project) replaceProject(server.project);
       setReady(true);
-      setSaveState('Saved to server');
+      setSaveState('All changes synced');
     }).catch(() => {
       // Don't enable autosave: an unreachable server must not be overwritten with the sample project.
       if (!active) return;
       setSaveState('Server unavailable, not saving');
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      window.clearTimeout(retryTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
     if (!ready) return;
-    setSaveState('Saving');
-    const timeout = window.setTimeout(() => {
-      writeServerProject(project).then(() => setSaveState('Saved to server')).catch(() => setSaveState('Could not save to server'));
-    }, 350);
+    if (project !== serverRef.current.project) setSaveState('Saving');
+    const timeout = window.setTimeout(() => void latest.current.flushSave(), 350);
     return () => window.clearTimeout(timeout);
   }, [project, ready]);
+
+  // Live updates: the server pushes every saved version to every open tab.
+  useEffect(() => {
+    if (!ready) return;
+    const events = new EventSource(EVENTS_ENDPOINT);
+    events.onopen = () => setLive(true);
+    events.onerror = () => setLive(false); // EventSource reconnects by itself; the server resends the current state
+    events.addEventListener('project', (event) => {
+      try {
+        const data = JSON.parse((event as MessageEvent<string>).data);
+        if (data.clientId === clientId) return; // our own save echoing back
+        latest.current.applyRemote(Number(data.revision), parseProject(data.project));
+      } catch {
+        // Ignore a malformed message; the next one carries the full project again.
+      }
+    });
+    return () => events.close();
+  }, [ready, clientId]);
 
   useEffect(() => {
     if (!drag) return;
@@ -714,7 +810,7 @@ function App() {
         <div className="project-name-wrap">
           <input aria-label="Project name" className="project-name" value={project.title} onChange={(event) => updateProject((current) => ({ ...current, title: event.target.value }))} />
           <ChevronRight className="project-chevron" size={14} />
-          <span className="save-indicator"><span className={`save-dot ${saveState.includes('Could not') || saveState.includes('unavailable') ? 'save-dot-warn' : ''}`} />{message || saveState}</span>
+          <span className="save-indicator"><span className={`save-dot ${saveState.includes('Could not') || saveState.includes('unavailable') || (ready && !live) ? 'save-dot-warn' : ''}`} />{message || saveState}{ready && !live ? ' · reconnecting' : ''}</span>
         </div>
         <div className="top-actions">
           <button className="button button-quiet" title="Create a new project" onClick={newProject}><FilePlus2 size={15} /><span>New</span></button>
@@ -895,7 +991,7 @@ function App() {
           <div className="inspector-bottom"><span className="inspector-bottom-icon"><Film size={13} /></span><span>VIDEO ASSETS</span><small>Not linked yet</small></div>
         </aside>
       </div>
-      <div className="statusbar"><div><span className="status-indicator" />SERVER PROJECT <span className="status-separator">/</span> JSON v1</div><div><span>TIMEBASE</span><strong>120,000 ticks / sec</strong><span className="status-separator">/</span><span className="status-draft">STORYBOARD MODE</span></div></div>
+      <div className="statusbar"><div><span className="status-indicator" />{live ? 'LIVE SYNC' : 'OFFLINE'} <span className="status-separator">/</span> JSON v1</div><div><span>TIMEBASE</span><strong>120,000 ticks / sec</strong><span className="status-separator">/</span><span className="status-draft">STORYBOARD MODE</span></div></div>
     </div>
   );
 }
