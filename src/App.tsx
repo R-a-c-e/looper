@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   Check,
   ChevronRight,
@@ -147,6 +147,87 @@ function AutoResizeTextarea({ value, ...props }: Omit<React.TextareaHTMLAttribut
   return <textarea {...props} ref={textareaRef} rows={1} value={value} />;
 }
 
+// Text box with a "previously used" dropdown: the list opens when you click into the empty box
+// and closes as soon as you start typing. Enter or + adds the typed text; clicking an option adds it.
+function OptionPicker({ placeholder, addLabel, options, swatch, onAdd }: {
+  placeholder: string;
+  addLabel: string;
+  options: string[];
+  swatch?: (option: string) => string;
+  onAdd: (value: string) => void;
+}) {
+  const [draft, setDraft] = useState('');
+  const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(-1);
+  const listId = useId();
+  const showList = open && draft === '' && options.length > 0;
+  const close = () => { setOpen(false); setHighlight(-1); };
+  const add = (value: string) => {
+    if (!value.trim()) return;
+    onAdd(value);
+    setDraft('');
+    close();
+  };
+  const step = (direction: 1 | -1) => {
+    setOpen(true);
+    setHighlight((current) => current < 0 ? (direction === 1 ? 0 : options.length - 1) : (current + direction + options.length) % options.length);
+  };
+  return (
+    <div className="option-picker">
+      <div className="person-picker">
+        <input
+          className="text-field"
+          role="combobox"
+          aria-label={placeholder}
+          aria-autocomplete="none"
+          aria-expanded={showList}
+          aria-controls={listId}
+          aria-activedescendant={showList && highlight >= 0 ? `${listId}-${highlight}` : undefined}
+          placeholder={placeholder}
+          value={draft}
+          onFocus={() => setOpen(true)}
+          onMouseDown={() => setOpen(true)}
+          onBlur={close}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setOpen(event.target.value === '');
+            setHighlight(-1);
+          }}
+          onKeyDown={(event) => {
+            if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && draft === '' && options.length > 0) {
+              event.preventDefault();
+              step(event.key === 'ArrowDown' ? 1 : -1);
+            } else if (event.key === 'Enter') {
+              event.preventDefault();
+              add(showList && highlight >= 0 ? options[highlight] : draft);
+            } else if (event.key === 'Escape' && showList) {
+              event.preventDefault();
+              close();
+            }
+          }}
+        />
+        <button className="icon-button subtle-icon person-add-button" type="button" title={addLabel} aria-label={addLabel} onClick={() => add(draft)}><Plus size={15} /></button>
+      </div>
+      {showList && <ul className="option-list" id={listId} role="listbox">
+        {options.map((option, index) => (
+          <li
+            key={option}
+            id={`${listId}-${index}`}
+            role="option"
+            aria-selected={index === highlight}
+            className={`option-item ${index === highlight ? 'option-item-active' : ''}`}
+            onMouseDown={(event) => { event.preventDefault(); add(option); }}
+            onMouseEnter={() => setHighlight(index)}
+          >
+            {swatch && <span className="option-swatch" style={{ backgroundColor: swatch(option) }} />}
+            <span className="option-text">{option}</span>
+          </li>
+        ))}
+      </ul>}
+    </div>
+  );
+}
+
 function createSampleProject(): Project {
   const categories: Category[] = [
     { id: 'question', label: 'Question', color: '#f47761' },
@@ -270,7 +351,6 @@ function App() {
   const [drag, setDrag] = useState<DragState | null>(null);
   const [categoryDraftOpen, setCategoryDraftOpen] = useState(false);
   const [categoryDraft, setCategoryDraft] = useState('');
-  const [personDraft, setPersonDraft] = useState('');
   const [tagColorPopover, setTagColorPopover] = useState<TagColorPopover>(null);
   const [message, setMessage] = useState('');
   const [history, setHistory] = useState<ProjectHistory>({ past: [], future: [] });
@@ -589,7 +669,7 @@ function App() {
     }
     clearSelection();
   };
-  const setSceneField = (key: 'title' | 'summary' | 'setting' | 'tags' | 'start' | 'duration', value: string) => {
+  const setSceneField = (key: 'title' | 'summary' | 'setting' | 'start' | 'duration', value: string) => {
     if (!selectedScene) return;
     updateProject((current) => ({
       ...current,
@@ -599,10 +679,6 @@ function App() {
           const number = Number(value);
           if (!Number.isFinite(number) || number < 0 || (key === 'duration' && number < 1)) return scene;
           return { ...scene, [key]: seconds(number) };
-        }
-        if (key === 'tags') {
-          const tags = value.split(',').map((tag) => tag.trim()).filter(Boolean);
-          return { ...scene, tags: [...new Set(tags)] };
         }
         return { ...scene, [key]: value };
       }),
@@ -627,10 +703,7 @@ function App() {
     const name = personName.trim();
     if (!name) return;
     const existing = project.people.find((person) => person.name.toLowerCase() === name.toLowerCase());
-    if (existing && selectedScene.people.some((person) => person.personId === existing.id)) {
-      setPersonDraft('');
-      return;
-    }
+    if (existing && selectedScene.people.some((person) => person.personId === existing.id)) return;
     const person: Person = existing ?? { id: makeId(), name };
     updateProject((current) => ({
       ...current,
@@ -640,7 +713,31 @@ function App() {
         people: [...scene.people, { personId: person.id, notes: '' }],
       }),
     }));
-    setPersonDraft('');
+  };
+  // Adds one or more tags (comma-separated) to the selected scene, reusing an existing tag's spelling
+  // when the typed name matches it apart from capitalisation.
+  const addTagToScene = (input: string) => {
+    if (!selectedScene) return;
+    const onScene = new Set(selectedScene.tags.map((tag) => tag.toLowerCase()));
+    const additions: string[] = [];
+    for (const typed of input.split(',').map((value) => value.trim()).filter(Boolean)) {
+      const tag = usedTagNames.find((name) => name.toLowerCase() === typed.toLowerCase()) ?? typed;
+      if (onScene.has(tag.toLowerCase())) continue;
+      onScene.add(tag.toLowerCase());
+      additions.push(tag);
+    }
+    if (additions.length === 0) return;
+    updateProject((current) => ({
+      ...current,
+      scenes: current.scenes.map((scene) => scene.id !== selectedScene.id ? scene : { ...scene, tags: [...scene.tags, ...additions] }),
+    }));
+  };
+  const removeTagFromScene = (tag: string) => {
+    if (!selectedScene) return;
+    updateProject((current) => ({
+      ...current,
+      scenes: current.scenes.map((scene) => scene.id !== selectedScene.id ? scene : { ...scene, tags: scene.tags.filter((item) => item !== tag) }),
+    }));
   };
   const setPersonNotes = (personId: ScenePerson['personId'], notes: string) => {
     if (!selectedScene) return;
@@ -965,18 +1062,32 @@ function App() {
             <div className="inspector-object-type"><span className="object-icon scene-object-icon"><Film size={15} /></span><span>SCENE</span><span className="object-id">{selectedScene.id.slice(0, 6).toUpperCase()}</span></div>
             <label className="field-label">Scene title<input className="text-field title-field" value={selectedScene.title} onChange={(event) => setSceneField('title', event.target.value)} /></label>
             <label className="field-label">Beat notes<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="What happens in this scene?" value={selectedScene.summary} onChange={(event) => setSceneField('summary', event.target.value)} /></label>
-            <label className="field-label">Setting<input className="text-field" placeholder="Where does this scene take place?" value={selectedScene.setting} onChange={(event) => setSceneField('setting', event.target.value)} /></label>
-            <div className="field-label"><div>People</div><div className="person-picker"><input className="text-field" aria-label="Select or add a person" list="project-people-options" placeholder="Select or add a person" value={personDraft} onChange={(event) => {
-              const name = event.target.value;
-              setPersonDraft(name);
-              if (project.people.some((person) => person.name.toLowerCase() === name.trim().toLowerCase())) addPersonToScene(name);
-            }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addPersonToScene(personDraft); } }} /><datalist id="project-people-options">{project.people.map((person) => <option key={person.id} value={person.name} />)}</datalist><button className="icon-button subtle-icon person-add-button" type="button" title="Add person to scene" aria-label="Add person to scene" onClick={() => addPersonToScene(personDraft)}><Plus size={15} /></button></div></div>
+            <label className="field-label">Setting<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="Where does this scene take place?" value={selectedScene.setting} onChange={(event) => setSceneField('setting', event.target.value)} /></label>
+            <div className="field-label"><div>People</div><OptionPicker
+              placeholder="Select or add a person"
+              addLabel="Add person to scene"
+              options={project.people
+                .filter((person) => !selectedScene.people.some((assigned) => assigned.personId === person.id))
+                .map((person) => person.name)
+                .sort((left, right) => left.localeCompare(right))}
+              onAdd={addPersonToScene}
+            /></div>
             {selectedScene.people.length > 0 && <div className="scene-people-list">{selectedScene.people.map((assignedPerson) => {
               const person = project.people.find((item) => item.id === assignedPerson.personId);
               if (!person) return null;
               return <div className="scene-person-entry" key={person.id}><div className="scene-person-content"><strong>{person.name}</strong><AutoResizeTextarea className="text-field person-notes-field auto-resize-textarea" aria-label={`Notes for ${person.name}`} placeholder={`Notes about ${person.name} in this scene`} value={assignedPerson.notes} onChange={(event) => setPersonNotes(person.id, event.target.value)} /></div><button className="icon-button person-remove-button" type="button" title={`Remove ${person.name} from scene`} aria-label={`Remove ${person.name} from scene`} onClick={() => removePersonFromScene(person.id)}><X size={13} /></button></div>;
             })}</div>}
-            <label className="field-label">Tags <span>(comma-separated)</span><input className="text-field" placeholder="intro, setup, outro" value={selectedScene.tags.join(', ')} onChange={(event) => setSceneField('tags', event.target.value)} /></label>
+            <div className="field-label"><div>Tags</div><OptionPicker
+              placeholder="Select or add a tag"
+              addLabel="Add tag to scene"
+              options={usedTagNames.filter((tag) => !selectedScene.tags.some((assigned) => assigned.toLowerCase() === tag.toLowerCase()))}
+              swatch={(tag) => getTagColor(project, tag)}
+              onAdd={addTagToScene}
+            /></div>
+            {selectedScene.tags.length > 0 && <div className="scene-tag-chips">{selectedScene.tags.map((tag) => {
+              const color = getTagColor(project, tag);
+              return <span className="scene-tag-chip" key={tag} style={{ color, backgroundColor: `${color}1f`, borderColor: `${color}66` }}><span className="scene-tag-chip-text">{tag}</span><button className="icon-button tag-chip-remove" type="button" title={`Remove tag ${tag}`} aria-label={`Remove tag ${tag}`} onClick={() => removeTagFromScene(tag)}><X size={11} /></button></span>;
+            })}</div>}
             <div className="field-row"><label className="field-label">Start <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedScene.start)} onChange={(event) => setSceneField('start', event.target.value)} /></label><label className="field-label">Duration <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedScene.duration)} onChange={(event) => setSceneField('duration', event.target.value)} /></label></div>
             <div className="inspector-info"><span className="info-icon"><Check size={13} /></span><span>Media can be attached to this scene later.</span></div><button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete scene</button>
           </div> : selectedLoop ? <div className="inspector-content">
