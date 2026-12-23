@@ -11,6 +11,8 @@ import {
   Maximize2,
   Minus,
   Move,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Save,
   Redo2,
@@ -24,6 +26,18 @@ import { mergeProjects } from './merge';
 const TICKS_PER_SECOND = 120_000;
 const SNAP_SECONDS = 0.5;
 const PROJECT_ENDPOINT = '/api/project';
+const DEFAULT_INSPECTOR_HEIGHT = 300;
+const MIN_INSPECTOR_HEIGHT = 150;
+
+// Layout preferences (outline collapsed, inspector height) are remembered per browser.
+const readPref = (key: string) => {
+  try { return window.localStorage.getItem(`looper:${key}`); } catch { return null; }
+};
+const writePref = (key: string, value: string) => {
+  try { window.localStorage.setItem(`looper:${key}`, value); } catch { /* storage unavailable: just don't remember */ }
+};
+const clampInspectorHeight = (height: number) =>
+  Math.round(Math.min(Math.max(height, MIN_INSPECTOR_HEIGHT), Math.max(MIN_INSPECTOR_HEIGHT + 50, window.innerHeight * 0.7)));
 const EVENTS_ENDPOINT = '/api/events';
 const SAVE_RETRY_MS = 3000;
 
@@ -149,49 +163,93 @@ function AutoResizeTextarea({ value, ...props }: Omit<React.TextareaHTMLAttribut
 
 // Text box with a "previously used" dropdown: the list opens when you click into the empty box
 // and closes as soon as you start typing. Enter or + adds the typed text; clicking an option adds it.
-function OptionPicker({ placeholder, addLabel, options, swatch, onAdd }: {
+// Pass `values` to get a chip input instead: the chosen values sit inside the box as removable
+// pills, the list stays open after each pick, and Backspace in the empty box removes the last one.
+function OptionPicker({ placeholder, addLabel, options, swatch, onAdd, values, onRemove }: {
   placeholder: string;
   addLabel: string;
   options: string[];
   swatch?: (option: string) => string;
   onAdd: (value: string) => void;
+  values?: string[];
+  onRemove?: (value: string) => void;
 }) {
+  const chipMode = values !== undefined;
   const [draft, setDraft] = useState('');
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(-1);
+  const [placement, setPlacement] = useState<React.CSSProperties>({});
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const listId = useId();
   const showList = open && draft === '' && options.length > 0;
   const close = () => { setOpen(false); setHighlight(-1); };
+  // The list is position: fixed so a short, scrolling panel can't clip it. It opens upwards
+  // when there isn't room below the box.
+  const openList = () => {
+    const bounds = wrapRef.current?.getBoundingClientRect();
+    if (bounds) {
+      const below = window.innerHeight - bounds.bottom;
+      const upwards = below < 200 && bounds.top > below;
+      setPlacement({
+        left: bounds.left,
+        width: chipMode ? bounds.width : Math.max(160, bounds.width - 40),
+        maxHeight: Math.min(220, (upwards ? bounds.top : below) - 12),
+        ...(upwards ? { bottom: window.innerHeight - bounds.top + 4 } : { top: bounds.bottom + 4 }),
+      });
+    }
+    setOpen(true);
+  };
+  // A fixed list would float away from its box on scroll or resize, so close it instead.
+  useEffect(() => {
+    if (!showList) return;
+    const onScroll = (event: Event) => {
+      if (!listRef.current?.contains(event.target as Node)) close();
+    };
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [showList]);
   const add = (value: string) => {
     if (!value.trim()) return;
     onAdd(value);
     setDraft('');
-    close();
+    if (chipMode) {
+      // Keep picking: reopen once the new chip is laid out, since the box may have grown a line.
+      setHighlight(-1);
+      requestAnimationFrame(() => { if (document.activeElement === inputRef.current) openList(); });
+    } else {
+      close();
+    }
   };
   const step = (direction: 1 | -1) => {
-    setOpen(true);
+    if (!open) openList();
     setHighlight((current) => current < 0 ? (direction === 1 ? 0 : options.length - 1) : (current + direction + options.length) % options.length);
   };
-  return (
-    <div className="option-picker">
-      <div className="person-picker">
+  const input = (
         <input
-          className="text-field"
+          ref={inputRef}
+          className={chipMode ? 'chip-input-field' : 'text-field'}
           role="combobox"
           aria-label={placeholder}
           aria-autocomplete="none"
           aria-expanded={showList}
           aria-controls={listId}
           aria-activedescendant={showList && highlight >= 0 ? `${listId}-${highlight}` : undefined}
-          placeholder={placeholder}
+          placeholder={chipMode && values.length > 0 ? '' : placeholder}
           value={draft}
-          onFocus={() => setOpen(true)}
-          onMouseDown={() => setOpen(true)}
+          onFocus={openList}
+          onMouseDown={openList}
           onBlur={close}
           onChange={(event) => {
             setDraft(event.target.value);
-            setOpen(event.target.value === '');
             setHighlight(-1);
+            if (event.target.value === '') openList();
+            else setOpen(false);
           }}
           onKeyDown={(event) => {
             if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && draft === '' && options.length > 0) {
@@ -203,12 +261,39 @@ function OptionPicker({ placeholder, addLabel, options, swatch, onAdd }: {
             } else if (event.key === 'Escape' && showList) {
               event.preventDefault();
               close();
+            } else if (event.key === 'Backspace' && chipMode && draft === '' && values.length > 0) {
+              event.preventDefault();
+              onRemove?.(values[values.length - 1]);
             }
           }}
         />
+  );
+  return (
+    <div className="option-picker">
+      {chipMode ? <div
+        className="text-field chip-input"
+        ref={wrapRef}
+        onMouseDown={(event) => {
+          // Clicking the box's empty space (not a chip) focuses the typing area and opens the list.
+          if (event.target !== event.currentTarget) return;
+          event.preventDefault();
+          inputRef.current?.focus();
+          openList();
+        }}
+      >
+        {values.map((value) => {
+          const color = swatch?.(value) ?? '#718078';
+          return <span className="scene-tag-chip" key={value} style={{ color, backgroundColor: `${color}1f`, borderColor: `${color}66` }}>
+            <span className="scene-tag-chip-text">{value}</span>
+            <button className="icon-button tag-chip-remove" type="button" title={`Remove ${value}`} aria-label={`Remove ${value}`} onMouseDown={(event) => event.preventDefault()} onClick={() => onRemove?.(value)}><X size={11} /></button>
+          </span>;
+        })}
+        {input}
+      </div> : <div className="person-picker" ref={wrapRef}>
+        {input}
         <button className="icon-button subtle-icon person-add-button" type="button" title={addLabel} aria-label={addLabel} onClick={() => add(draft)}><Plus size={15} /></button>
-      </div>
-      {showList && <ul className="option-list" id={listId} role="listbox">
+      </div>}
+      {showList && <ul className="option-list" id={listId} role="listbox" ref={listRef} style={placement}>
         {options.map((option, index) => (
           <li
             key={option}
@@ -308,35 +393,61 @@ function getSceneRows(scenes: Scene[]) {
   });
 }
 
-function getSceneTagRows(scenes: Scene[]) {
-  const segments: { tag: string; start: number; end: number }[] = [];
+// A tag segment is a run of consecutive scenes (in time order) that all carry the tag.
+// Its length is the time it spans; a gap in the run starts a new segment.
+type TagSegment = { tag: string; start: number; end: number; sceneIds: string[] };
+const segmentLength = (segment: TagSegment) => segment.end - segment.start;
+
+function getTagSegments(scenes: Scene[]) {
+  const segments: TagSegment[] = [];
   const orderedScenes = [...scenes].sort((left, right) => left.start - right.start);
-  let previousSegments = new Map<string, { tag: string; start: number; end: number }>();
+  let previousSegments = new Map<string, TagSegment>();
 
   for (const scene of orderedScenes) {
     const sceneEnd = scene.start + scene.duration;
-    const currentSegments = new Map<string, { tag: string; start: number; end: number }>();
+    const currentSegments = new Map<string, TagSegment>();
     for (const tag of new Set(scene.tags.map((value) => value.trim()).filter(Boolean))) {
       const continued = previousSegments.get(tag);
       if (continued) {
         continued.end = sceneEnd;
+        continued.sceneIds.push(scene.id);
         currentSegments.set(tag, continued);
       } else {
-        const segment = { tag, start: scene.start, end: sceneEnd };
+        const segment = { tag, start: scene.start, end: sceneEnd, sceneIds: [scene.id] };
         segments.push(segment);
         currentSegments.set(tag, segment);
       }
     }
     previousSegments = currentSegments;
   }
+  return segments;
+}
 
+// Lengths used to order tags longest-first everywhere: per scene (the length of the run that
+// scene belongs to) and per tag (its longest run anywhere, for tags not yet on a scene).
+function getTagLengths(segments: TagSegment[]) {
+  const byScene = new Map<string, Map<string, number>>();
+  const longest = new Map<string, number>();
+  for (const segment of segments) {
+    const length = segmentLength(segment);
+    longest.set(segment.tag, Math.max(longest.get(segment.tag) ?? 0, length));
+    for (const sceneId of segment.sceneIds) {
+      const sceneLengths = byScene.get(sceneId) ?? new Map<string, number>();
+      sceneLengths.set(segment.tag, length);
+      byScene.set(sceneId, sceneLengths);
+    }
+  }
+  return { byScene, longest };
+}
+
+function getSceneTagRows(segments: TagSegment[]) {
   const rowIntervals: { start: number; end: number }[][] = [];
-  return segments.sort((left, right) => right.end - right.start - (left.end - left.start) || left.start - right.start).map((segment) => {
+  return [...segments].sort((left, right) => segmentLength(right) - segmentLength(left) || left.start - right.start).map((segment) => {
     let row = rowIntervals.findIndex((intervals) => intervals.every((interval) => interval.end <= segment.start || segment.end <= interval.start));
     if (row < 0) row = rowIntervals.length;
     rowIntervals[row] ??= [];
     rowIntervals[row].push({ start: segment.start, end: segment.end });
-    return { ...segment, row };
+    return { tag: segment.tag, start: segment.start, end: segment.end, row };
   });
 }
 
@@ -360,6 +471,25 @@ function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const [clientId] = useState(makeId);
   const [live, setLive] = useState(false);
+  const [outlineCollapsed, setOutlineCollapsed] = useState(() => readPref('outlineCollapsed') === '1');
+  const [inspectorHeight, setInspectorHeight] = useState(() => clampInspectorHeight(Number(readPref('inspectorHeight')) || DEFAULT_INSPECTOR_HEIGHT));
+  useEffect(() => writePref('outlineCollapsed', outlineCollapsed ? '1' : '0'), [outlineCollapsed]);
+  useEffect(() => writePref('inspectorHeight', String(inspectorHeight)), [inspectorHeight]);
+  // Drag the inspector's top edge to resize it; double-click the edge to reset.
+  const startInspectorResize = (event: React.PointerEvent) => {
+    event.preventDefault();
+    const startY = event.clientY;
+    const startHeight = inspectorHeight;
+    const onMove = (move: PointerEvent) => setInspectorHeight(clampInspectorHeight(startHeight - (move.clientY - startY)));
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      document.body.classList.remove('resizing-rows');
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    document.body.classList.add('resizing-rows');
+  };
   const serverRef = useRef<ServerState>({ revision: 0, project: null });
   const savingRef = useRef(false);
   const retryTimerRef = useRef<number | undefined>(undefined);
@@ -615,6 +745,15 @@ function App() {
   const selectedLoop = selection?.kind === 'loop' ? project.loops.find((loop) => loop.id === selection.id) : undefined;
   const usedTagNames = [...new Set(project.scenes.flatMap((scene) => scene.tags.map((tag) => tag.trim()).filter(Boolean)))].sort((left, right) => left.localeCompare(right));
   const usedTagColors = [...new Set(usedTagNames.map((tag) => getTagColor(project, tag)))];
+  const tagSegments = getTagSegments(project.scenes);
+  const tagLengths = getTagLengths(tagSegments);
+  // A scene's tags, longest consecutive run first (ties alphabetical).
+  const sortSceneTags = (scene: Scene) => {
+    const lengths = tagLengths.byScene.get(scene.id);
+    return [...scene.tags].sort((left, right) => (lengths?.get(right.trim()) ?? 0) - (lengths?.get(left.trim()) ?? 0) || left.localeCompare(right));
+  };
+  // Tags not on a scene yet, ordered by their longest run anywhere.
+  const byLongestTag = (left: string, right: string) => (tagLengths.longest.get(right) ?? 0) - (tagLengths.longest.get(left) ?? 0) || left.localeCompare(right);
   useEffect(() => {
     if (tagColorPopover && !usedTagNames.includes(tagColorPopover.tag)) setTagColorPopover(null);
   }, [tagColorPopover, usedTagNames]);
@@ -626,7 +765,7 @@ function App() {
   const sceneRowCount = Math.max(1, ...sceneRows.map(({ row }) => row + 1));
   const loopRows = getLoopRows(project.loops);
   const loopRowCount = Math.max(2, ...loopRows.map(({ row }) => row + 1));
-  const sceneTagRows = getSceneTagRows(project.scenes);
+  const sceneTagRows = getSceneTagRows(tagSegments);
   const sceneTagRowCount = Math.max(0, ...sceneTagRows.map(({ row }) => row + 1));
   const sceneTagRowHeight = 18;
   const sceneTop = 74 + Math.max(0, sceneTagRowCount - 1) * sceneTagRowHeight;
@@ -921,14 +1060,18 @@ function App() {
         </div>
       </header>
 
-      <div className="workspace">
-        <aside className="outline-panel">
-          <div className="panel-heading"><div><span className="eyebrow">PROJECT MAP</span><h2>Outline</h2></div></div>
+      <div className={`workspace ${outlineCollapsed ? 'workspace-outline-collapsed' : ''}`}>
+        {outlineCollapsed ? <aside className="outline-panel outline-collapsed" aria-label="Outline (collapsed)">
+          <button className="icon-button subtle-icon" title="Show outline" aria-label="Show outline" aria-expanded={false} onClick={() => setOutlineCollapsed(false)}><PanelLeftOpen size={15} /></button>
+          <span className="outline-rail-count" title={`${project.scenes.length} scenes`}><Film size={13} />{String(project.scenes.length).padStart(2, '0')}</span>
+          <span className="outline-rail-count" title={`${project.loops.length} loops`}><CircleDot size={13} />{String(project.loops.length).padStart(2, '0')}</span>
+        </aside> : <aside className="outline-panel">
+          <div className="panel-heading"><div><span className="eyebrow">PROJECT MAP</span><h2>Outline</h2></div><button className="icon-button subtle-icon" title="Hide outline" aria-label="Hide outline" aria-expanded onClick={() => setOutlineCollapsed(true)}><PanelLeftClose size={15} /></button></div>
           <div className="outline-section-title"><span>SCENES</span><span className="outline-section-actions"><span className="count-pill">{String(project.scenes.length).padStart(2, '0')}</span><button className="icon-button subtle-icon outline-add-item" title="Create scene" aria-label="Create scene" onClick={addScene}><Plus size={14} /></button></span></div>
           <div className="outline-list">
             {[...project.scenes].sort((a, b) => a.start - b.start).map((scene, index) => (
               <button key={scene.id} className={`outline-item ${isSelected('scene', scene.id) ? 'outline-item-selected' : ''}`} onClick={(event) => { if (event.shiftKey) toggleMultiSelection('scene', scene.id); else selectOne('scene', scene.id); setView('timeline'); }}>
-                <span className="outline-index">{String(index + 1).padStart(2, '0')}</span><span className="outline-copy"><strong>{scene.title || 'Untitled scene'}</strong><small>{formatClock(scene.start)} <span>·</span> {formatClock(scene.start + scene.duration)}</small>{scene.tags.length > 0 && <span className="scene-tags">{scene.tags.map((tag) => <span className="scene-tag" key={tag} style={{ color: getTagColor(project, tag), backgroundColor: `${getTagColor(project, tag)}20` }}>{tag}</span>)}</span>}</span>
+                <span className="outline-index">{String(index + 1).padStart(2, '0')}</span><span className="outline-copy"><strong>{scene.title || 'Untitled scene'}</strong><small>{formatClock(scene.start)} <span>·</span> {formatClock(scene.start + scene.duration)}</small>{scene.tags.length > 0 && <span className="scene-tags">{sortSceneTags(scene).map((tag) => <span className="scene-tag" key={tag} style={{ color: getTagColor(project, tag), backgroundColor: `${getTagColor(project, tag)}20` }}>{tag}</span>)}</span>}</span>
               </button>
             ))}
             {project.scenes.length === 0 && <p className="empty-note">Your scene sequence starts here.</p>}
@@ -944,7 +1087,7 @@ function App() {
             {project.loops.length === 0 && <p className="empty-note">Open a question, idea, or visual thread.</p>}
           </div>
           <div className="outline-footer"><span className="footer-mark"><Move size={13} /></span><span>Shape the story in time.</span></div>
-        </aside>
+        </aside>}
 
         <main className="editor-panel">
           <div className="editor-heading">
@@ -1052,55 +1195,72 @@ function App() {
           </div>}
         </main>
 
-        <aside className="inspector-panel">
-          <div className="inspector-heading"><div><span className="eyebrow">DETAILS</span><h2>Inspector</h2></div><button className="icon-button subtle-icon" title="Clear selection" aria-label="Clear selection" onClick={clearSelection}><X size={15} /></button></div>
-          {selectionGroup && selectionGroup.ids.length > 1 ? <div className="inspector-content">
-            <div className="inspector-object-type"><span className={`object-icon ${selectionGroup.kind === 'scene' ? 'scene-object-icon' : 'loop-object-icon'}`}>{selectionGroup.kind === 'scene' ? <Film size={15} /> : <CircleDot size={15} />}</span><span>{selectionGroup.kind === 'scene' ? 'SCENES' : 'LOOPS'}</span><span className="object-id">{selectionGroup.ids.length} SELECTED</span></div>
-            <div className="selection-summary"><strong>{selectionGroup.ids.length} {selectionGroup.kind === 'scene' ? 'scenes' : 'loops'} selected</strong></div>
-            <button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete selected</button>
-          </div> : selectedScene ? <div className="inspector-content">
-            <div className="inspector-object-type"><span className="object-icon scene-object-icon"><Film size={15} /></span><span>SCENE</span><span className="object-id">{selectedScene.id.slice(0, 6).toUpperCase()}</span></div>
-            <label className="field-label">Scene title<input className="text-field title-field" value={selectedScene.title} onChange={(event) => setSceneField('title', event.target.value)} /></label>
-            <label className="field-label">Beat notes<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="What happens in this scene?" value={selectedScene.summary} onChange={(event) => setSceneField('summary', event.target.value)} /></label>
-            <label className="field-label">Setting<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="Where does this scene take place?" value={selectedScene.setting} onChange={(event) => setSceneField('setting', event.target.value)} /></label>
-            <div className="field-label"><div>People</div><OptionPicker
-              placeholder="Select or add a person"
-              addLabel="Add person to scene"
-              options={project.people
-                .filter((person) => !selectedScene.people.some((assigned) => assigned.personId === person.id))
-                .map((person) => person.name)
-                .sort((left, right) => left.localeCompare(right))}
-              onAdd={addPersonToScene}
-            /></div>
-            {selectedScene.people.length > 0 && <div className="scene-people-list">{selectedScene.people.map((assignedPerson) => {
-              const person = project.people.find((item) => item.id === assignedPerson.personId);
-              if (!person) return null;
-              return <div className="scene-person-entry" key={person.id}><div className="scene-person-content"><strong>{person.name}</strong><AutoResizeTextarea className="text-field person-notes-field auto-resize-textarea" aria-label={`Notes for ${person.name}`} placeholder={`Notes about ${person.name} in this scene`} value={assignedPerson.notes} onChange={(event) => setPersonNotes(person.id, event.target.value)} /></div><button className="icon-button person-remove-button" type="button" title={`Remove ${person.name} from scene`} aria-label={`Remove ${person.name} from scene`} onClick={() => removePersonFromScene(person.id)}><X size={13} /></button></div>;
-            })}</div>}
-            <div className="field-label"><div>Tags</div><OptionPicker
-              placeholder="Select or add a tag"
-              addLabel="Add tag to scene"
-              options={usedTagNames.filter((tag) => !selectedScene.tags.some((assigned) => assigned.toLowerCase() === tag.toLowerCase()))}
-              swatch={(tag) => getTagColor(project, tag)}
-              onAdd={addTagToScene}
-            /></div>
-            {selectedScene.tags.length > 0 && <div className="scene-tag-chips">{selectedScene.tags.map((tag) => {
-              const color = getTagColor(project, tag);
-              return <span className="scene-tag-chip" key={tag} style={{ color, backgroundColor: `${color}1f`, borderColor: `${color}66` }}><span className="scene-tag-chip-text">{tag}</span><button className="icon-button tag-chip-remove" type="button" title={`Remove tag ${tag}`} aria-label={`Remove tag ${tag}`} onClick={() => removeTagFromScene(tag)}><X size={11} /></button></span>;
-            })}</div>}
-            <div className="field-row"><label className="field-label">Start <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedScene.start)} onChange={(event) => setSceneField('start', event.target.value)} /></label><label className="field-label">Duration <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedScene.duration)} onChange={(event) => setSceneField('duration', event.target.value)} /></label></div>
-            <div className="inspector-info"><span className="info-icon"><Check size={13} /></span><span>Media can be attached to this scene later.</span></div><button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete scene</button>
-          </div> : selectedLoop ? <div className="inspector-content">
-            <div className="inspector-object-type"><span className="object-icon loop-object-icon" style={{ color: selectedCategory?.color }}><CircleDot size={15} /></span><span>LOOP</span><span className="object-id">{selectedLoop.id.slice(0, 6).toUpperCase()}</span></div>
-            <label className="field-label">Loop title<input className="text-field title-field" value={selectedLoop.title} onChange={(event) => setLoopField('title', event.target.value)} /></label>
-            <label className="field-label">What opens here?<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="Describe the thread or payoff." value={selectedLoop.description} onChange={(event) => setLoopField('description', event.target.value)} /></label>
-            <label className="field-label">Category</label><div className="category-select-wrap"><span className="category-swatch" style={{ background: selectedCategory?.color ?? '#718078' }} /><select className="text-field category-select" value={selectedLoop.categoryId} onChange={(event) => setLoopField('categoryId', event.target.value)}>{project.categories.map((category) => <option value={category.id} key={category.id}>{category.label}</option>)}</select></div>
-            {categoryDraftOpen ? <div className="new-category-row"><input autoFocus className="text-field" placeholder="New category" value={categoryDraft} onChange={(event) => setCategoryDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') addCategory(); if (event.key === 'Escape') setCategoryDraftOpen(false); }} /><button className="icon-button confirm-category" title="Add category" aria-label="Add category" onClick={addCategory}><Check size={15} /></button></div> : <button className="add-category-link" onClick={() => setCategoryDraftOpen(true)}><Plus size={13} />Create category</button>}
-            <div className="field-row loop-time-fields"><label className="field-label">Opens <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedLoop.start)} onChange={(event) => setLoopField('start', event.target.value)} /></label><label className="field-label">Closes <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedLoop.end)} onChange={(event) => setLoopField('end', event.target.value)} /></label></div>
-            <div className="loop-duration-card"><span>OPEN DURATION</span><strong>{formatSecondsInput(selectedLoop.end - selectedLoop.start)}<small> sec</small></strong></div><button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete loop</button>
-          </div> : <div className="inspector-empty"><div className="inspector-empty-mark"><CircleDot size={21} /></div><strong>Select a scene or loop</strong><span>Its timing, notes, and category will be ready to edit here.</span></div>}
-          <div className="inspector-bottom"><span className="inspector-bottom-icon"><Film size={13} /></span><span>VIDEO ASSETS</span><small>Not linked yet</small></div>
-        </aside>
+        <section className="inspector-panel" aria-label="Inspector" style={{ '--inspector-height': `${inspectorHeight}px` } as React.CSSProperties}>
+          <div className="inspector-resize" role="separator" aria-orientation="horizontal" aria-label="Resize inspector" title="Drag to resize, double-click to reset" onPointerDown={startInspectorResize} onDoubleClick={() => setInspectorHeight(clampInspectorHeight(DEFAULT_INSPECTOR_HEIGHT))} />
+          <div className="inspector-bar">
+            <span className="eyebrow">INSPECTOR</span>
+            {selectionGroup && selectionGroup.ids.length > 1
+              ? <div className="inspector-object-type"><span className={`object-icon ${selectionGroup.kind === 'scene' ? 'scene-object-icon' : 'loop-object-icon'}`}>{selectionGroup.kind === 'scene' ? <Film size={15} /> : <CircleDot size={15} />}</span><span>{selectionGroup.kind === 'scene' ? 'SCENES' : 'LOOPS'}</span><span className="object-id">{selectionGroup.ids.length} SELECTED</span></div>
+              : selectedScene ? <div className="inspector-object-type"><span className="object-icon scene-object-icon"><Film size={15} /></span><span>SCENE</span><span className="object-id">{selectedScene.id.slice(0, 6).toUpperCase()}</span></div>
+              : selectedLoop ? <div className="inspector-object-type"><span className="object-icon loop-object-icon" style={{ color: selectedCategory?.color }}><CircleDot size={15} /></span><span>LOOP</span><span className="object-id">{selectedLoop.id.slice(0, 6).toUpperCase()}</span></div>
+              : null}
+            <span className="inspector-assets"><Film size={12} />VIDEO ASSETS <small>Not linked yet</small></span>
+            <button className="icon-button subtle-icon" title="Clear selection" aria-label="Clear selection" onClick={clearSelection}><X size={15} /></button>
+          </div>
+          {selectionGroup && selectionGroup.ids.length > 1 ? <div className="inspector-body">
+            <div className="inspector-col inspector-col-main">
+              <div className="selection-summary"><strong>{selectionGroup.ids.length} {selectionGroup.kind === 'scene' ? 'scenes' : 'loops'} selected</strong></div>
+              <button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete selected</button>
+            </div>
+          </div> : selectedScene ? <div className="inspector-body inspector-body-three">
+            <div className="inspector-col inspector-col-main">
+              <label className="field-label">Scene title<input className="text-field title-field" value={selectedScene.title} onChange={(event) => setSceneField('title', event.target.value)} /></label>
+              <div className="field-label"><div>Tags</div><OptionPicker
+                placeholder="Select or add a tag"
+                addLabel="Add tag to scene"
+                options={usedTagNames.filter((tag) => !selectedScene.tags.some((assigned) => assigned.toLowerCase() === tag.toLowerCase())).sort(byLongestTag)}
+                swatch={(tag) => getTagColor(project, tag)}
+                onAdd={addTagToScene}
+                values={sortSceneTags(selectedScene)}
+                onRemove={removeTagFromScene}
+              /></div>
+              <div className="field-row"><label className="field-label">Start <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedScene.start)} onChange={(event) => setSceneField('start', event.target.value)} /></label><label className="field-label">Duration <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedScene.duration)} onChange={(event) => setSceneField('duration', event.target.value)} /></label></div>
+              <button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete scene</button>
+            </div>
+            <div className="inspector-col inspector-col-detail">
+              <label className="field-label">Setting<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="Where does this scene take place?" value={selectedScene.setting} onChange={(event) => setSceneField('setting', event.target.value)} /></label>
+              <label className="field-label">Notes<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="What happens in this scene?" value={selectedScene.summary} onChange={(event) => setSceneField('summary', event.target.value)} /></label>
+            </div>
+            <div className="inspector-col inspector-col-side">
+              <div className="field-label"><div>People</div><OptionPicker
+                placeholder="Select or add a person"
+                addLabel="Add person to scene"
+                options={project.people
+                  .filter((person) => !selectedScene.people.some((assigned) => assigned.personId === person.id))
+                  .map((person) => person.name)
+                  .sort((left, right) => left.localeCompare(right))}
+                onAdd={addPersonToScene}
+              /></div>
+              {selectedScene.people.length > 0 && <div className="scene-people-list">{selectedScene.people.map((assignedPerson) => {
+                const person = project.people.find((item) => item.id === assignedPerson.personId);
+                if (!person) return null;
+                return <div className="scene-person-entry" key={person.id}><div className="scene-person-content"><strong>{person.name}</strong><AutoResizeTextarea className="text-field person-notes-field auto-resize-textarea" aria-label={`Notes for ${person.name}`} placeholder={`Notes about ${person.name} in this scene`} value={assignedPerson.notes} onChange={(event) => setPersonNotes(person.id, event.target.value)} /></div><button className="icon-button person-remove-button" type="button" title={`Remove ${person.name} from scene`} aria-label={`Remove ${person.name} from scene`} onClick={() => removePersonFromScene(person.id)}><X size={13} /></button></div>;
+              })}</div>}
+            </div>
+          </div> : selectedLoop ? <div className="inspector-body">
+            <div className="inspector-col inspector-col-main">
+              <label className="field-label">Loop title<input className="text-field title-field" value={selectedLoop.title} onChange={(event) => setLoopField('title', event.target.value)} /></label>
+              <label className="field-label">Category</label><div className="category-select-wrap"><span className="category-swatch" style={{ background: selectedCategory?.color ?? '#718078' }} /><select className="text-field category-select" value={selectedLoop.categoryId} onChange={(event) => setLoopField('categoryId', event.target.value)}>{project.categories.map((category) => <option value={category.id} key={category.id}>{category.label}</option>)}</select></div>
+              {categoryDraftOpen ? <div className="new-category-row"><input autoFocus className="text-field" placeholder="New category" value={categoryDraft} onChange={(event) => setCategoryDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') addCategory(); if (event.key === 'Escape') setCategoryDraftOpen(false); }} /><button className="icon-button confirm-category" title="Add category" aria-label="Add category" onClick={addCategory}><Check size={15} /></button></div> : <button className="add-category-link" onClick={() => setCategoryDraftOpen(true)}><Plus size={13} />Create category</button>}
+              <div className="field-row loop-time-fields"><label className="field-label">Opens <span>(sec)</span><input className="text-field numeric-field" type="number" min="0" step="0.5" value={formatSecondsInput(selectedLoop.start)} onChange={(event) => setLoopField('start', event.target.value)} /></label><label className="field-label">Closes <span>(sec)</span><input className="text-field numeric-field" type="number" min="1" step="0.5" value={formatSecondsInput(selectedLoop.end)} onChange={(event) => setLoopField('end', event.target.value)} /></label></div>
+              <div className="loop-duration-card"><span>OPEN DURATION</span><strong>{formatSecondsInput(selectedLoop.end - selectedLoop.start)}<small> sec</small></strong></div>
+              <button className="delete-button" onClick={deleteSelection}><Trash2 size={14} />Delete loop</button>
+            </div>
+            <div className="inspector-col inspector-col-detail">
+              <label className="field-label">What opens here?<AutoResizeTextarea className="text-field notes-field auto-resize-textarea" placeholder="Describe the thread or payoff." value={selectedLoop.description} onChange={(event) => setLoopField('description', event.target.value)} /></label>
+            </div>
+          </div> : <div className="inspector-empty"><div className="inspector-empty-mark"><CircleDot size={21} /></div><div><strong>Select a scene or loop</strong><br /><span>Its timing, notes, and category will be ready to edit here.</span></div></div>}
+        </section>
       </div>
       <div className="statusbar"><div><span className="status-indicator" />{live ? 'LIVE SYNC' : 'OFFLINE'} <span className="status-separator">/</span> JSON v1</div><div><span>TIMEBASE</span><strong>120,000 ticks / sec</strong><span className="status-separator">/</span><span className="status-draft">STORYBOARD MODE</span></div></div>
     </div>
